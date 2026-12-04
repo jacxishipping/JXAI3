@@ -1,7 +1,12 @@
 //! Scalar causal MHA/GQA reference over FP32 [tokens, heads, channels] views.
 //! Caller-owned row scratch bounds working storage; f64 arithmetic provides an
-//! oracle for future optimized implementations. No KV-cache ownership is implied.
+//! oracle for future optimized implementations. An optional bounded persistent
+//! KV cache stores populated key/value rows for incremental decoding; attention
+//! itself still reads caller-supplied views.
 #![deny(unsafe_code)]
+
+mod kv;
+pub use kv::{KvCache, KvCacheConfig, KvCacheError};
 
 use rci_tensor::{TensorShape, TensorView, TensorViewMut};
 

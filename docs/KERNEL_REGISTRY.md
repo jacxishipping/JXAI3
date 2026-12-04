@@ -8,14 +8,15 @@ values to `run`. The registry module has a runnable dot-product example.
 cargo run -p rci-kernels --example inspect-kernels --locked
 ```
 
-The inspector prints detected hardware, seventeen compiled scalar descriptors, and
-the selection report from an executed dot product whose result is 14. It makes
-no SIMD or throughput claim.
+The inspector prints detected hardware, twenty-five compiled scalar descriptors,
+and the selection report from an executed dot product whose result is 14. It
+makes no SIMD or throughput claim.
 
 ## Contract
 
-Requests cover Add, Multiply, Scale, Dot, Gemm, Gemv, RmsNorm, Embedding, Silu,
-SwiGlu, Softmax, Rope, CausalAttention, AddRows, RmsNormRows, SwiGluRows and Reshape. They hold
+Requests cover Add, Multiply, Scale, Dot, Gemm, Gemv, QuantizedDot,
+QuantizedMatvec, QuantizedMatmul, QuantizedEmbedding, RmsNorm, Embedding, Silu, SwiGlu, Softmax,
+Rope, CausalAttention, AddRows, RmsNormRows, SwiGluRows and Reshape. They hold
 validated FP32 tensor views and exclusively borrow output where applicable.
 The request's operation, shapes, layouts and actual starting alignments come
 from those views, rather than caller-supplied workload summaries. Shared
@@ -27,7 +28,7 @@ Embedding workload dimensions are vocabulary,tokens,width; vector workloads
 report length. See SCALAR_KERNELS.md for numerical and mask contracts.
 
 Every internal candidate couples a descriptor with an executable function.
-Descriptors include operation, FP32 input/accumulation precision, backend,
+Descriptors include operation, operand storage/accumulation precision, backend,
 architecture restriction, required process-usable features, supported layout,
 starting alignment, reduction-size multiple, empty-shape support, scratch bytes,
 threading ownership and priority. The registry is immutable after construction.
@@ -50,6 +51,16 @@ layouts and valid empty shapes. Attention requires caller-supplied f64 scratch;
 other scalar candidates need none. They always provide a
 fallback for valid FP32 requests in the built-in registry. Malformed requests
 return typed errors, rather than being made valid by fallback.
+
+Quantized dot, matvec, matmul and embedding requests carry an explicit
+`QuantType` plus packed byte slices, never typed packed tensors. FP32 operands
+and outputs remain views and must be contiguous. Eight scalar candidates cover
+Q4_0/Q8_0 dot, matvec, row-wise matmul and row gather; descriptor `dtype`
+records the packed format and
+accumulation stays F32. The other format's candidate is rejected with
+`Rejection::DType`, reduction width must be a multiple of 32, and row/matrix
+lengths and embedding IDs are validated before any write. Packed bytes are not
+reinterpreted as scalars.
 
 Only scalar candidates exist in production today. Tests inject private mock
 candidates to check rejection and deterministic ordering; those mocks are not
@@ -75,7 +86,8 @@ crate. This avoids implying that hardware capability creates executable code.
 Capabilities are sampled at construction, not pinned to a CPU or continuously
 refreshed. The existing heterogeneous-CPU and compiler target-feature caveats
 in HARDWARE_DISCOVERY.md apply. There is no autotuning, affinity, parallel
-execution, quantized dispatch, external registration or forced backend option.
+execution, external registration, forced backend option or fused quantized
+dequantize-plus-GEMM.
 Only attention has a typed scratch handoff; generic fixed candidate scratch remains unsupported. Source scalar loops may be autovectorized by the compiler.
 Reports and metadata are allocated during dispatch; overhead has not been tuned.
 
@@ -91,7 +103,8 @@ cargo test -p rci-kernels --locked
 
 Eight decoder-operator tests additionally execute embedding, SiLU, SwiGLU and
 softmax, check their selected IDs, and verify invalid embedding/softmax previews
-fail without writing. The built-in registry now has seventeen scalar descriptors.
+fail without writing. The built-in registry now has twenty-five scalar
+descriptors, including eight quantized dot/matvec/matmul/embedding entries.
 
 RoPE requests carry validated RopeConfig and explicit or contiguous integer
 positions. Selection checks rank-three equal shapes, rotary width and the full

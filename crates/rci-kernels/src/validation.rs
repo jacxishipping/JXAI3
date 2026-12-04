@@ -1,4 +1,4 @@
-use crate::KernelError;
+use crate::{KernelError, QuantType};
 use rci_tensor::TensorMetadata;
 
 pub(crate) fn dimensions<'a>(
@@ -161,4 +161,108 @@ pub(crate) fn reshape(input: &TensorMetadata, out: &TensorMetadata) -> Result<us
         });
     }
     Ok(input.shape().elements())
+}
+
+/// Validate one packed row against a rank-one FP32 vector.
+pub(crate) fn quantized_row(
+    format: QuantType,
+    row: &[u8],
+    x: &TensorMetadata,
+) -> Result<usize, KernelError> {
+    let n = dimensions(x, 1, "x")?[0];
+    if row.len() != rci_quant::row_bytes(format, n)? {
+        return Err(KernelError::ShapeMismatch {
+            operation: "quantized_dot",
+        });
+    }
+    Ok(n)
+}
+
+/// Validate packed matrix bytes and rank-one FP32 input/output shapes.
+pub(crate) fn quantized_matvec(
+    format: QuantType,
+    matrix: &[u8],
+    rows: usize,
+    cols: usize,
+    x: &TensorMetadata,
+    out: &TensorMetadata,
+) -> Result<(), KernelError> {
+    if dimensions(x, 1, "x")?[0] != cols || dimensions(out, 1, "out")?[0] != rows {
+        return Err(KernelError::ShapeMismatch {
+            operation: "quantized_matvec",
+        });
+    }
+    let row_bytes = rci_quant::row_bytes(format, cols)?;
+    let expected = rows
+        .checked_mul(row_bytes)
+        .ok_or(rci_quant::QuantError::ArithmeticOverflow)?;
+    if matrix.len() != expected {
+        return Err(KernelError::ShapeMismatch {
+            operation: "quantized_matvec",
+        });
+    }
+    Ok(())
+}
+
+/// Validate packed matrix bytes and rank-two FP32 input/output shapes.
+pub(crate) fn quantized_matmul(
+    format: QuantType,
+    matrix: &[u8],
+    rows: usize,
+    cols: usize,
+    x: &TensorMetadata,
+    out: &TensorMetadata,
+) -> Result<usize, KernelError> {
+    let x = dimensions(x, 2, "x")?;
+    let (tokens, width) = (x[0], x[1]);
+    if width != cols || dimensions(out, 2, "out")? != [tokens, rows] {
+        return Err(KernelError::ShapeMismatch {
+            operation: "quantized_matmul",
+        });
+    }
+    let row_bytes = rci_quant::row_bytes(format, cols)?;
+    let expected = rows
+        .checked_mul(row_bytes)
+        .ok_or(rci_quant::QuantError::ArithmeticOverflow)?;
+    if matrix.len() != expected {
+        return Err(KernelError::ShapeMismatch {
+            operation: "quantized_matmul",
+        });
+    }
+    Ok(tokens)
+}
+
+/// Validate packed embedding bytes, output shape and every row ID before writes.
+pub(crate) fn quantized_embedding(
+    format: QuantType,
+    matrix: &[u8],
+    rows: usize,
+    cols: usize,
+    ids: &[u32],
+    out: &TensorMetadata,
+) -> Result<(), KernelError> {
+    if dimensions(out, 2, "out")? != [ids.len(), cols] {
+        return Err(KernelError::ShapeMismatch {
+            operation: "quantized_embedding",
+        });
+    }
+    let row_bytes = rci_quant::row_bytes(format, cols)?;
+    let expected = rows
+        .checked_mul(row_bytes)
+        .ok_or(rci_quant::QuantError::ArithmeticOverflow)?;
+    if matrix.len() != expected {
+        return Err(KernelError::ShapeMismatch {
+            operation: "quantized_embedding",
+        });
+    }
+    for (index, &id) in ids.iter().enumerate() {
+        if usize::try_from(id).map_or(true, |id| id >= rows) {
+            return Err(KernelError::InvalidEmbeddingId {
+                index,
+                id,
+                vocabulary: rows,
+            });
+        }
+    }
+    Ok(())
 }

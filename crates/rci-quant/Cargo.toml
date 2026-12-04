@@ -1,6 +1,6 @@
 [package]
 name = "rci-quant"
-description = "Explicit quantization block formats and decoders (planned)."
+description = "Explicit Q4_0/Q8_0 block decoding and scalar dot/matvec references."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,3 +8,6 @@ publish.workspace = true
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+proptest = { version = "=1.6.0", default-features = false, features = ["std"] }

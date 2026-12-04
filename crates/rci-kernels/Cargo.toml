@@ -13,6 +13,7 @@ workspace = true
 rci-attention = { path = "../rci-attention" }
 rci-tensor = { path = "../rci-tensor" }
 rci-hardware = { path = "../rci-hardware" }
+rci-quant = { path = "../rci-quant" }
 serde = { version = "1", features = ["derive"] }
 
 [dev-dependencies]

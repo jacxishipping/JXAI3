@@ -235,6 +235,8 @@ pub(crate) fn parse<R: Read + Seek>(reader: &mut R, limits: &ParseLimits) -> Res
         let tensor_type = match type_id {
             0 => TensorType::F32,
             1 => TensorType::F16,
+            2 => TensorType::Q4_0,
+            8 => TensorType::Q8_0,
             24 => TensorType::I8,
             25 => TensorType::I16,
             26 => TensorType::I32,
@@ -243,9 +245,25 @@ pub(crate) fn parse<R: Read + Seek>(reader: &mut R, limits: &ParseLimits) -> Res
             30 => TensorType::BF16,
             _ => return Err(GgufError::UnsupportedTensorType { name, type_id }),
         };
-        let byte_len = elements
-            .checked_mul(tensor_type.element_bytes())
-            .ok_or_else(|| p.invalid("tensor byte length overflow"))?;
+        let byte_len = if let Some((block_elements, block_bytes)) = tensor_type.block_layout() {
+            // GGUF dimensions are ordered fastest-first, so the block format
+            // applies to dimension zero. Total elements then remain divisible.
+            if dimensions[0] % block_elements != 0 {
+                return Err(p.invalid("quantized tensor row is not block-aligned"));
+            }
+            elements
+                .checked_div(block_elements)
+                .and_then(|blocks| blocks.checked_mul(block_bytes))
+                .ok_or_else(|| p.invalid("tensor byte length overflow"))?
+        } else {
+            elements
+                .checked_mul(
+                    tensor_type
+                        .element_bytes()
+                        .ok_or_else(|| p.invalid("missing tensor element size"))?,
+                )
+                .ok_or_else(|| p.invalid("tensor byte length overflow"))?
+        };
         let relative_offset = p.u64()?;
         if relative_offset % u64::from(alignment) != 0 {
             return Err(p.invalid("unaligned tensor offset"));

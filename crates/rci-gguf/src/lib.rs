@@ -114,14 +114,28 @@ pub enum TensorType {
     I32,
     I64,
     F64,
+    /// 32-element `f16`-scaled 4-bit blocks from `rci-quant`.
+    Q4_0,
+    /// 32-element `f16`-scaled 8-bit blocks from `rci-quant`.
+    Q8_0,
 }
 impl TensorType {
-    pub fn element_bytes(self) -> u64 {
-        match self {
+    /// Unpacked byte size per element, or `None` for block-quantized formats.
+    pub fn element_bytes(self) -> Option<u64> {
+        Some(match self {
             Self::I8 => 1,
             Self::F16 | Self::BF16 | Self::I16 => 2,
             Self::F32 | Self::I32 => 4,
             Self::F64 | Self::I64 => 8,
+            Self::Q4_0 | Self::Q8_0 => return None,
+        })
+    }
+    /// `(elements_per_block, encoded_bytes_per_block)` for block-quantized types.
+    pub fn block_layout(self) -> Option<(u64, u64)> {
+        match self {
+            Self::Q4_0 => Some((rci_quant::QK as u64, rci_quant::Q4_0_BLOCK_BYTES as u64)),
+            Self::Q8_0 => Some((rci_quant::QK as u64, rci_quant::Q8_0_BLOCK_BYTES as u64)),
+            _ => None,
         }
     }
 }

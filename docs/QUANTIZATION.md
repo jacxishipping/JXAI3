@@ -1,0 +1,106 @@
+# Quantization blocks
+
+`rci-quant` implements the byte-level contracts for the Q4_0 and Q8_0 block
+formats used by GGUF. It provides scalar decode, dot-product and matvec
+references, and the kernel registry exposes format-specific dispatch entries.
+It does not construct a graph or execute a quantized checkpoint.
+
+## Block layouts
+
+Both formats use `QK = 32` elements per block.
+
+| Format | Bytes per block | Layout |
+|---|---|---|
+| Q4_0 | 18 | little-endian binary16 `d`, then 16 packed bytes |
+| Q8_0 | 34 | little-endian binary16 `d`, then 32 signed bytes |
+
+Q4_0 element order follows the GGUF encoder: packed byte `j` stores element `j`
+in its low nibble and element `j + 16` in its high nibble, each decoded as
+`d * (nibble - 8)`. Q8_0 decodes byte `j` as `d * int8(byte_j)`.
+
+`f16_bits_to_f32` decodes signed zero, subnormals, normals, infinities and NaN
+without an external dependency.
+
+## Operations
+
+- `decode_q4_0_block` / `decode_q8_0_block` validate exact block length and
+  return `[f32; 32]`.
+- `dequantize(format, row, out)` requires the row to be an exact number of
+  blocks and `out.len()` to equal the decoded element count.
+- `dot(format, row, x)` requires one input per decoded element. Products are
+  accumulated in f64 and rounded once to f32, independent of block order.
+- `matvec(format, matrix, rows, cols, x, out)` requires block-aligned columns,
+  exact matrix/input/output lengths, and validates the whole shape before
+  writing any output.
+- `row_bytes(format, cols)` rejects non-block-aligned column counts and checked
+  multiplication overflow.
+- `QuantizedMatrix::new` borrows packed bytes for a validated `rows`/`cols`
+  shape; `matvec` delegates to the same scalar reference without decoding the
+  whole matrix into FP32.
+- `Request::QuantizedMatmul` applies the same row product to every row of a
+  `[tokens, cols]` FP32 matrix, producing `[tokens, rows]`.
+- `Request::QuantizedEmbedding` gathers `ids.len()` rows from a packed
+  `(rows, cols)` matrix into `[ids.len(), cols]` by validating every ID first
+  and decoding only the selected rows.
+
+Errors distinguish row alignment, length mismatch, invalid matrix shape,
+unaligned columns and arithmetic overflow.
+
+## Kernel-registry integration
+
+`rci-kernels` now has `Request::QuantizedDot`, `Request::QuantizedMatvec`,
+`Request::QuantizedMatmul` and `Request::QuantizedEmbedding`.
+Packed matrix bytes stay untyped; the request carries an explicit `QuantType`
+and FP32 tensor views for the vector operands, so packed data is never
+reinterpreted as scalar storage. Dot takes one packed row and a contiguous FP32
+vector. Matvec takes `rows` packed rows of `cols` values, plus contiguous FP32
+input/output vectors.
+
+Selection exposes eight candidates: `scalar.q4_0.dot`, `scalar.q8_0.dot`,
+`scalar.q4_0.matvec`, `scalar.q8_0.matvec`, `scalar.q4_0.matmul`,
+`scalar.q8_0.matmul`, `scalar.q4_0.embedding` and `scalar.q8_0.embedding`.
+Their descriptor dtype records the
+packed format while accumulation remains F32. A request's format rejects the
+other format's candidate with `Rejection::DType`. Quantized candidates require
+contiguous vector operands and a 32-element reduction multiple. Shape, row
+length, matrix length and block alignment are validated before selection or
+output writes. Embedding also rejects any out-of-vocabulary ID before writing.
+Dispatch is scalar; no SIMD or fused path is claimed.
+
+## Tensor metadata integration
+
+`rci-tensor` exposes Q4_0/Q8_0 block metadata (32 elements; 18/34 encoded bytes)
+and accepts contiguous, block-aligned quantized shapes. Logical and storage byte
+lengths derive from the block count; strided quantized layouts and unaligned
+shapes fail explicitly. No typed view or scalar interpretation is created for
+packed data.
+
+## GGUF directory integration
+
+`rci-gguf` now recognizes GGUF tensor type IDs 2 (Q4_0) and 8 (Q8_0). Because
+GGUF dimensions are fastest-first, the parser requires dimension zero to be a
+multiple of 32 and computes `byte_len = elements / 32 * block_bytes`. Other
+quantized IDs (for example Q4_1, Q5_0, Q5_1) still fail explicitly with
+`UnsupportedTensorType`. Recognizing a directory entry is not an inference
+claim.
+
+## Tests and example
+
+Eight tests cover binary16 edge cases, nibble order, signed Q8 values,
+dequantization length/alignment errors, dot equivalence, multi-row matvec and
+pre-write validation. A property test checks 256 cases per format that `dot`
+matches dequantized products.
+
+```sh
+cargo test -p rci-quant --locked
+cargo run -p rci-quant --example dequantize --locked
+```
+
+## Limits
+
+- No Q4_1, Q5_0, Q5_1 or K-quant block families.
+- No SIMD, fused dequantize-and-GEMM, packing or autotuning.
+- No fused dequantize-and-GEMM in the registry; it calls the scalar dot/matvec
+  references per row.
+- The registry does not execute decoded model weights or a quantized checkpoint.
+- Dot/matvec are scalar references intended as correctness oracles.

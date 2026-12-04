@@ -1,9 +1,9 @@
 # Model metadata and token interfaces
 
-These initial M1 interfaces validate abstract decoder dimensions and token-ID
-boundaries. They do not load GGUF weights, implement model tokenizers or execute
-an architecture. They add no external dependency or unsafe code. `rci-model`
-depends on `rci-tokenizer`; neither depends on the runtime or GGUF parser.
+These interfaces validate abstract decoder dimensions, token-ID boundaries and
+one Llama-family GGUF tensor map. They do not decode weights, implement model
+tokenizers or execute an architecture. `rci-model` depends on `rci-tokenizer` and
+the bounded `rci-gguf` directory parser; no unsafe code is added.
 
 ## Token contract
 
@@ -34,6 +34,43 @@ fallible output-vector reservation. Budgets are logical output limits and do
 not include enum/allocator overhead or the caller's existing input allocations.
 This fixture has no GGUF, BPE, SentencePiece or checkpoint compatibility.
 
+## SentencePiece reference tokenizer
+
+`SentencePieceTokenizer::new(pieces, scores, token_types, specials,
+add_dummy_prefix)` implements the score-ranked adjacent-merge algorithm over
+caller-supplied pieces. IDs follow piece order. Scores must be finite and match
+the piece count; optional int32 token types must also match. Duplicate pieces,
+empty pieces, type values outside 0..=6 and malformed type-6 byte tokens fail
+explicitly. Tokens named `<0xXX>` provide byte fallback, using type 6 when token
+types are present. Without token types, the `<0xXX>` shape identifies bytes and
+special IDs classify control tokens.
+
+Encoding prepends the `U+2581` dummy marker when configured, replaces ASCII
+spaces with that marker, merges the highest-scoring adjacent pair whose
+concatenation is a non-special piece, and falls back to bytes or the unknown ID.
+Decoding maps `U+2581` back to a space, joins byte tokens, validates UTF-8 and
+removes one leading dummy space. Special tokens require explicit skipping.
+Token and byte limits are enforced.
+
+`LlamaSpec::sentence_piece_tokenizer()` builds this from preserved GGUF arrays:
+scores are required, `tokenizer.ggml.model` must be `"llama"` or `"spm"` when
+present, and the dummy prefix is enabled. The type does not normalize text or
+apply llama3-style regex pre-tokenization, so full checkpoint compatibility is
+not claimed.
+
+## GPT-2 byte-level BPE
+
+`Gpt2BpeTokenizer::new(pieces, merges, token_types, specials)` implements the
+standard GPT-2 byte-to-Unicode mapping and rank-ordered adjacent merges. IDs
+follow piece order; merge indices are ranks. Each merge string must be
+`"<left> <right>"`, both operands and the concatenated result must be pieces,
+and duplicate pairs fail explicitly. Encoding maps input bytes to Unicode
+symbols, repeatedly merges the lowest-rank adjacent pair, then maps symbols to
+IDs. Decoding reverses the byte mapping and validates UTF-8. Token and byte
+limits use the same contract as other backends. Special tokens require explicit
+skipping. Special-token strings in input are not recognized specially, and no
+normalization is applied.
+
 ## Abstract decoder metadata
 
 Construct `ModelMetadata::new(architecture, dimensions, vocabulary)` from explicit
@@ -47,9 +84,10 @@ private validated state.
 
 Construction checks representability of embedding/projection element products
 and a per-layer K+V context product. These checks do not estimate all model bytes,
-all-layer cache size, dtype storage or process RAM. This abstraction does not
-cover architectures with other head dimensions, RoPE settings or tensor layouts;
-those need future explicit adapters and their own validation.
+all-layer cache size, dtype storage or process RAM. The concrete Llama loader
+adds optional RoPE metadata parsing, but this abstract metadata object does not;
+architectures with other head dimensions, rotary layouts or tensor layouts still
+need explicit adapters and their own validation.
 
 `metadata.validate_tokens(ids)` checks IDs against the metadata vocabulary and
 length against its context limit. This includes inserted specials. An arbitrary
@@ -57,12 +95,43 @@ external tokenizer with the same vocabulary size is not necessarily compatible:
 matching ID-to-piece mappings, normalization, special IDs and model provenance
 will be required by a future loader.
 
-The built-in `ArchitectureRegistry` deliberately has no supported entries.
+## Llama GGUF mapping
+
+`LlamaSpec::from_gguf(&GgufInfo)` requires `general.architecture = "llama"` and
+reads context, embedding, feed-forward, block, attention-head and KV-head counts
+from `llama.*` metadata, RMSNorm epsilon from
+`llama.attention.layer_norm_rms_epsilon`, vocabulary size from the
+`tokenizer.ggml.tokens` string array, and optional BOS/EOS/unknown IDs.
+`tokenizer_metadata()` preserves the tokenizer model/pre labels, token strings,
+optional float scores, optional int32 token types and optional merge strings.
+Scores and token types must match the token count when present; malformed array
+containers or elements fail explicitly. This is data preservation, not an
+encoder, normalization rule, merge algorithm or byte fallback. It then validates
+the complete expected tensor set:
+
+- `token_embd.weight`, `output_norm.weight`, optional `output.weight`
+- per layer `attn_norm`, `attn_q`, `attn_k`, `attn_v`, `attn_output`,
+  `ffn_norm`, `ffn_gate`, `ffn_up`, `ffn_down`
+
+GGUF fastest-first dimensions are checked exactly. For example `attn_q` is
+`[embedding, attention_heads * head_dim]` and `attn_k`/`attn_v` use the KV width.
+Tensor types F32, F16, BF16, Q4_0 and Q8_0 are accepted. Missing, duplicated,
+dimensionally wrong, extra or unsupported tensors fail explicitly; optional bias
+variants are currently rejected rather than ignored. A missing `output.weight`
+records a tied output projection. `required_tensor_count`, `rms_epsilon`,
+`metadata` and `tied_output` are exposed.
+
+This is a mapping validator, not a loader: weight bytes are not decoded, no
+graph is built, and no inference or architecture-compatibility claim is made.
+Exposing tokenizer arrays also does not make their IDs compatible with the
+synthetic `ByteTokenizer`.
+
+The built-in `ArchitectureRegistry` still has no supported entries.
 `require_execution_support(metadata)` returns `UnsupportedArchitecture` for all
 labels, including names that resemble existing model families. Private metadata
 invariants establish dimensional consistency only. There is no weight ownership,
-GGUF metadata conversion, tokenizer loading, tensor-name mapping, RoPE/attention
-configuration or inference session in this crate yet.
+tokenizer loading, RoPE/attention configuration or inference session in this
+crate yet.
 
 ```sh
 cargo run -p rci-model --example token-boundary --locked
@@ -74,10 +143,13 @@ reports that no executable architecture is available.
 
 ## Validation and next operators
 
-Five tokenizer tests cover vocabulary/special bounds, normalization-free UTF-8,
-embedded NULs, explicit special handling, token/byte budget edges, malformed UTF-8
-and deterministic Unicode scalar coverage across planes. Five model tests cover
-MHA/GQA dimensions, zero/invalid head configurations, overflow, model-context and
+Three new Llama tests cover untied and tied maps, metadata type/range failures,
+invalid head relationships, duplicate/extra/missing/wrong-dimension tensors and
+unsupported storage types. Five tokenizer tests cover vocabulary/special bounds,
+normalization-free UTF-8, embedded NULs, explicit special handling, token/byte
+budget edges, malformed UTF-8 and deterministic Unicode scalar coverage across
+planes. Five model tests cover MHA/GQA dimensions, zero/invalid head
+configurations, overflow, model-context and
 vocabulary validation, and the empty execution-support registry. An executable
 tokenizer doctest verifies Unicode round trips.
 

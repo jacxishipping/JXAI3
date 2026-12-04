@@ -135,7 +135,7 @@ impl WorkerPool {
         let task = Box::new(move || {
             let result = catch_request(|| {
                 let storage = plan
-                    .execute_storage(&inputs, &tokens, &registry)
+                    .execute_storage(&inputs, &tokens, &[], &registry)
                     .map_err(PoolError::Execution)?;
                 let mut lease = lease;
                 lease.shrink(storage.retained_payload_bytes);

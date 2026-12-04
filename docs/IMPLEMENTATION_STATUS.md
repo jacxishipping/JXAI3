@@ -526,9 +526,358 @@ Clippy, 185 tests and twelve doctests, release build, warning-free docs,
 all-target AArch64 cross-compilation and six Criterion smoke workloads passed.
 See [SYNTHETIC_TRANSFORMER.md](SYNTHETIC_TRANSFORMER.md).
 
+## M2/M6 — Persistent KV cache foundation
+
+Added `rci_attention::KvCache`, a session-owned bounded store of contiguous
+`[max_context, kv_heads, head_dim]` keys and values per layer. A single shared
+position is the first unwritten row. `append` validates layer count, rank,
+head/width dimensions, equal row counts and capacity for every layer before
+writing any byte, so a failed append cannot leave a partially advanced cursor.
+Per-layer views expose exactly the populated prefix for use with `causal`; reset
+retains capacity and never exposes stale rows. Retained and used byte counts are
+reported separately.
+
+Six tests cover configuration and overflow rejection, per-buffer and aggregate
+byte limits, atomic multi-layer validation, empty appends, reset/reuse, and
+incremental decode parity. The parity test pre-fills two of six positions, then
+appends one row before each single-query decode and matches a one-shot f64
+causal reference for GQA. A new example prints position, bytes and an
+incremental attention result. No model, generation loop, architecture execution
+or execution-plan cache integration is claimed. See [KV_CACHE.md](KV_CACHE.md).
+
+On 2026-12-04, pinned Rust 1.85.0 Linux x86-64 `cargo fmt`, strict all-target
+Clippy, the attention crate tests and the new example passed. Full workspace,
+docs and AArch64 qualification are recorded after the combined run below.
+
+## M4 — Q4_0/Q8_0 block decoders and GGUF sizing
+
+Implemented `rci-quant` block contracts for GGUF Q4_0 and Q8_0. Q4_0 uses an
+f16 scale plus 16 packed bytes with low/high nibble order matching the GGUF
+encoder; Q8_0 uses an f16 scale plus 32 signed bytes. Binary16 decoding handles
+signed zero, subnormals, normals, infinities and NaN without a dependency.
+`dequantize`, `dot` and `matvec` validate row alignment, exact element counts and
+matrix shape before writing; dot accumulates in f64 and rounds once. Eight
+tests plus a 256-case-per-format property test cover nibble order, signed values,
+f16 edge cases, length/alignment errors, dot equivalence, multi-row matvec and
+pre-write preservation. See [QUANTIZATION.md](QUANTIZATION.md).
+
+Also filled the `rci-tensor` packed-format contracts: Q4_0/Q8_0 now expose exact
+32-element/18-or-34-byte block metadata and accept only contiguous, block-aligned
+shapes, with logical/storage bytes derived from block count. Strided quantized
+layouts and unaligned shapes fail explicitly; no typed packed view is created.
+The tensor contract test was rewritten for the filled metadata.
+
+Extended `rci-gguf` to recognize tensor type IDs 2 (Q4_0) and 8 (Q8_0). Because
+GGUF dimensions are fastest-first, dimension zero must be block-aligned and
+byte lengths use `elements / 32 * block_bytes`; Q4_1/Q5_0/Q5_1 remain explicit
+`UnsupportedTensorType` errors. The parser suite now has seventeen tests.
+
+Added kernel-registry `QuantizedDot` and `QuantizedMatvec` requests with
+`scalar.q4_0.dot`, `scalar.q8_0.dot`, `scalar.q4_0.matvec` and
+`scalar.q8_0.matvec` candidates. Requests carry an explicit `QuantType` and
+packed bytes, never typed packed views; FP32 vector operands must be contiguous
+and the reduction width must be block-aligned. Descriptor dtype records the
+packed format, accumulation remains F32, and the other format is rejected with
+`Rejection::DType`. Four new dispatch tests cover dot, matvec, format rejection
+and shape/alignment errors. No fused dequantize-plus-GEMM, SIMD path or
+quantized checkpoint execution is claimed.
+
+## M2 — Llama GGUF metadata and tensor-map validation
+
+Added `rci_model::LlamaSpec`, which consumes a bounded `GgufInfo` snapshot and
+validates `general.architecture = "llama"`, all required `llama.*` dimensions,
+positive finite RMSNorm epsilon, the string tokenizer vocabulary and optional
+special IDs. It builds the existing `ModelMetadata` and then validates the whole
+expected tensor map: embeddings, final norm, optional output projection, and per
+layer attention/FFN norms, Q/K/V projections, attention output and gate/up/down
+projections. GGUF fastest-first dimensions are checked exactly, including
+GQA/MQA KV widths; accepted storage types are F32, F16, BF16, Q4_0 and Q8_0.
+
+Missing, duplicate, extra, dimensionally wrong and unsupported tensors fail
+explicitly, so optional bias variants are rejected rather than silently ignored.
+A missing `output.weight` records a tied output. `LlamaSpec` itself does not
+decode weight bytes, build a graph, or claim inference; the architecture registry
+remains empty. Three tests cover valid tied/untied maps and metadata/tensor failures. See
+[MODEL_TOKEN_INTERFACES.md](MODEL_TOKEN_INTERFACES.md).
+
+## M2 — Bounded GGUF tensor decoding
+
+Added `rci_model::decode_tensor`, which decodes one named tensor from a supplied
+file-byte snapshot into contiguous row-major FP32 storage. F32, F16, BF16, Q4_0
+and Q8_0 are supported; other GGUF types fail explicitly. The decoder revalidates
+the tensor byte length, block alignment, file range, reversed row-major shape and
+the caller's byte budget before allocating, so it is safe to point at untrusted
+directories. GGUF `[in, out]` matrices become `[out, in]`, matching the existing
+row-major GEMV plans.
+
+Extended it with `LlamaSpec::load_weights`, which decodes a validated Llama map
+into `LlamaWeights`: token embedding, final norm, optional untied output and all
+per-layer attention/FFN matrices. Loading passes only the remaining aggregate
+budget to each tensor, so retained capacity never exceeds the caller's limit.
+Tied specs expose the token embedding as the output projection. GGUF
+fastest-first dimensions are reversed into row-major weight shapes.
+
+Added `packed_matrix` and `LlamaSpec::load_packed`, which borrow validated
+Q4_0/Q8_0 projection matrices as `rci_quant::QuantizedMatrix` views while
+decoding only rank-one normalization vectors. `PackedLlamaWeights` reports
+borrowed packed bytes separately from retained FP32 norm bytes, so projection
+storage is not expanded to FP32. Tied output reuses the borrowed token matrix.
+
+Tests cover F32/F16/BF16 conversion, Q4_0/Q8_0 block order, missing tensors,
+out-of-range offsets, byte-length and quantized-alignment mismatches,
+unsupported types, allocation limits, tied/untied full loads, quantized
+end-to-end loading, loader-time revalidation, packed Q4_0/Q8_0 views, tied
+packed output, packed-format rejection and packed scalar budgets. The example
+decodes an F32 matrix, a Q4_0 row and a borrowed packed matrix. Loading itself
+builds no graph; FFN plan construction is a separate step. See
+[WEIGHT_DECODING.md](WEIGHT_DECODING.md).
+
+## M2/M4 — Runtime packed projection nodes
+
+Added `Operator::QuantizedGemv` and `ExecutionPlan::new_with_packed_weights`.
+Plans describe borrowed Q4_0/Q8_0 matrices by `(rows, cols)` only and own no
+packed bytes or decoded weights. `execute_with_packed(inputs, tokens, packed,
+registry)` checks the packed-weight count and every matrix shape before any node
+runs, then dispatches `scalar.q4_0.matvec` or `scalar.q8_0.matvec` through the
+registry. Construction rejects non-block-aligned columns, shape inference
+enforces `[K]` input against `(M,K)` weights, and plain execution of a plan that
+needs packed weights fails explicitly. Sessions and pools remain FP32-only.
+
+Four tests cover Q4_0/Q8_0 dispatch with reported kernel IDs, plain-execution
+rejection, borrowed-shape checks and construction errors. This section adds only
+projection nodes; later sections build layer and full-model graphs on top. See
+[RUNTIME_CORE.md](RUNTIME_CORE.md).
+
+## M4 — Llama FFN block plan
+
+Added `LlamaSpec::ffn_plan` and `LlamaFfnPlan`, which build a checked
+one-token residual FFN plan from a validated spec. The graph is RMSNorm, packed
+gate/up GEMV, SwiGLU, packed down GEMV and residual add; the plan owns only
+shapes, while `packed_weights(layer)` returns the layer's borrowed gate, up and
+down matrices in plan order. Both widths must be 32-element block aligned.
+Callers supply the hidden `[D]` vector and the layer's FP32 `[D]` norm vector as
+plan inputs. One integration test runs Q4_0 and Q8_0 fixtures end to end and
+checks reported kernel IDs. Attention, token embedding, cache-aware decoding and
+full model execution are outside this FFN-only plan. See
+[LLAMA_PLANNING.md](LLAMA_PLANNING.md).
+
+## M2/M6 — Runtime cache-backed attention
+
+Added `Operator::CachedAttention` and `ExecutionPlan::execute_with_cache`.
+Current Q/K/V rows are staged into a caller-borrowed `KvCache`; attention reads
+the committed prefix plus the staged rows and uses the cache position as the
+query start. The plan owns no cache and can be reused across decode steps.
+
+`KvCache` gained staged multi-layer transactions: `stage` writes one layer
+beyond the cursor, `layer_keys_staged`/`layer_values_staged` expose that layer's
+staged view, `commit` advances the shared cursor only after every layer is
+staged, and `abort_staged` discards uncommitted rows. Runtime execution
+preflights cache shape, capacity, layer and transaction state, and aborts staged
+rows on any error. Plain execution of a cache plan fails with `MissingCache`.
+
+Twelve tests cover staged visibility, all-or-nothing commit, abort, duplicate
+and mixed append rejection, two-step cached attention equivalence, missing/busy
+caches, capacity, shape and multi-layer coverage rejection, rollback after a
+failed node, cached RoPE positions and rank-one flattening. The operator reuses
+`scalar.f32.causal_attention`; no new numerical path is claimed. See
+[KV_CACHE.md](KV_CACHE.md) and [RUNTIME_CORE.md](RUNTIME_CORE.md).
+
+## M2/M4 — Cached RoPE and Llama layer plan
+
+Added `Operator::CachedRope`, which starts RoPE at the cache's committed
+position, and `Operator::Flatten`, which copies any contiguous tensor to
+rank one through the existing reshape kernel. `SplitHeads` now also accepts a
+single `[H*D]` vector and produces `[1,H,D]`, avoiding a separate squeeze node.
+
+Added `LlamaSpec::layer_plan` and `LlamaLayerPlan`. The 20-node plan covers
+RMSNorm, packed Q/K/V, head splits, cached RoPE on Q/K, cache-backed attention,
+head merge/flatten, packed output projection, residual add, and the packed FFN
+residual block. RoPE parameters and attention scale are explicit inputs;
+`LlamaSpec::rope_config()` can derive RoPE from metadata. Execution requires a one-layer
+`KvCache`; the same plan is reused across decode steps.
+
+Three runtime tests cover cached RoPE against explicit positions, missing cache
+rejection and flattening. Two model tests cover dependency-free parameter
+rejection and two cached decode steps over Q4_0 and Q8_0 fixtures with cache
+position and kernel-ID checks. See [LLAMA_PLANNING.md](LLAMA_PLANNING.md).
+
+## M2/M4 — Packed embedding, full model and greedy decode
+
+Added `Operator::QuantizedEmbedding` and matching Q4_0/Q8_0 kernel candidates.
+The operator validates every token ID, gathers only selected packed rows and
+returns `[tokens, width]`; it takes no FP32 operand. The registry now has 23
+scalar descriptors, eight of them quantized.
+
+Added `LlamaModelPlan`. Its one-token graph starts at the packed token embedding,
+runs every block over one shared multi-layer KV cache, applies the final norm
+and ends at vocabulary logits. The plan owns shapes only; `norm_inputs` copies
+normalization vectors under a byte budget and `packed_weights` lists the token
+matrix, seven matrices per block and the tied/untied output projection.
+`cache_config()` returns the required cache shape.
+
+Added `prefill`, which appends prompt tokens one at a time into the same cache
+and returns the last logits, and `greedy_decode`, which repeatedly executes the
+full-model plan, selects the lowest-ID finite argmax and optionally stops after
+a supplied token. `greedy_generate` combines incremental prefill with decode
+without executing the final prompt token twice. These greedy entry points do
+not sample; the sampled variants are described below.
+
+Tests execute Q4_0/Q8_0 full-model plans over two cached tokens, check logits
+shape, cache position, embedding/attention/projection kernel IDs, and exercise
+tied and untied output projections. A two-layer plan runs over one shared
+two-layer cache, checking normalized input order and all-layer staging. Greedy
+decode tests cover step count, cache advance and stop-token inclusion, while
+prefill tests cover incremental cache growth, continued decode and empty-prompt
+rejection. Sampling and stop sequences are described below.
+
+## M2 — KV cache rewind and prefix reuse
+
+Added `KvCache::rewind(position)`. It moves the committed cursor back to an
+earlier position while retaining buffer capacity, rejects targets beyond the
+current position, and rejects a staged transaction instead of committing or
+discarding it. Stale suffix bytes are never exposed and are overwritten by later
+appends.
+
+Tests cover truncation, repeated rewind, out-of-range rejection, staged
+rejection, overwriting a rewound row, and a model-level shared-prefix reuse that
+matches fresh three-token logits after rewinding to a one-token prefix.
+
+## M2 — Reusable decoder state
+
+Exposed `LlamaDecoder` from `rci-model`. It borrows one model plan, its packed
+weights and a mutable KV cache, copies normalization inputs once under a byte
+budget, and then serves repeated `prefill`, `step` and `position` calls. The
+existing free functions construct one internally, while the text stop-string
+loop now keeps a single decoder across marker checks instead of rebuilding the
+same buffers for every token.
+
+Tests compare a prefill-plus-step sequence with a single incremental prefill over
+an independent cache and verify cache positions. This changes no graph math and
+makes no performance claim.
+
+## M2 — Batched prefill plan
+
+Added `Operator::QuantizedMatmul` and matching Q4_0/Q8_0 candidates, taking a
+`[tokens, cols]` FP32 matrix to `[tokens, rows]`. The registry now has 25 scalar
+descriptors, eight quantized.
+
+Added `LlamaSpec::batch_plan` and `LlamaBatchPlan`. The fixed token count is
+chosen at construction so runtime shapes and storage remain statically
+validated. The graph embeds all rows, uses row-wise normalization, residual and
+SwiGLU nodes plus packed matmul projections, stages every cache row in one
+transaction, and returns row-major `[tokens, vocabulary]` logits. Added
+`prefill_batch`, which validates the exact plan token count and advances the
+cache once per prompt.
+
+Tests cover kernel/operator row projection and compare every batched logits row
+against token-by-token prefill over a two-layer shared cache, including cache
+position and empty-prompt behavior. Each batch plan also carries a one-token
+decode plan sharing its cache configuration; `greedy_generate_batched` and
+`sample_generate_batched` use the final prompt row to start decoding without
+re-executing it. Tests compare both with incremental generation. This is still a
+reference graph, not a throughput claim.
+
+## M2 — Variable-prompt batched prefill
+
+Added `LlamaSpec::prefill_batch_for`, `BatchPrefillOptions` and
+`BatchPrefillError`. For a nonempty prompt of any length it builds a
+fixed-size batch plan for exactly that row count, then reuses `prefill_batch`.
+This removes the need for callers to predeclare a token count, but each call
+constructs a plan; it is not in-graph dynamic shape support. Empty prompts
+return `None` without touching the cache, and plan/execution failures remain
+distinguishable. Tests compare a four-token batched run against incremental
+prefill prefixes, plus empty input and invalid attention-scale handling.
+
+## M2 — Seeded sampling, penalties and stop sequences
+
+Added `Sampler` with finite positive temperature, optional positive top-k and
+top-p mass, and a deterministic xorshift seed. Candidates are finite logits
+sorted by value with lower token IDs breaking ties; top-p keeps the smallest
+prefix meeting the threshold and always retains one candidate. Added
+`sample_decode` and `sample_generate`, which mirror the greedy entry points but
+select through the sampler.
+
+Added `PenaltyOptions` for repetition, frequency and presence penalties.
+Samplers record observed tokens; sampled decode records its first token and
+generated tokens, while sampled generation records its prompt and generated
+tokens. `clear_history` restores neutral behavior.
+
+`GreedyOptions` also accepts token-ID stop sequences. Matching is suffix-based
+over generated tokens, empty sequences are ignored, and the matching sequence is
+included without being executed as another input.
+
+Tests cover option and penalty validation, deterministic replay,
+top-k/top-p/penalty selection, history recording and clearing, all-nonfinite
+logits, cache advancement, stop-token and stop-sequence inclusion, ignored
+empty sequences and empty-prompt rejection.
+This is reference sampling only; no distribution or quality claim is made.
+
+## M2 — Tokenizer text adapter
+
+Added `generate_text`, which encodes a prompt with a caller-supplied
+`rci_tokenizer::Tokenizer`, requires an exact vocabulary-size match with the
+model plan, and decodes only generated token IDs. It runs `greedy_generate` by
+default, optionally uses `sample_generate` with penalties, and defaults the stop
+token to the tokenizer's EOS. `TextOptions.stop_strings` adds decoded-text
+stops: the token completing a marker is returned in `tokens` but is not
+executed, so the cache ends before it, and `text` is truncated before the first
+marker. A mismatch returns an explicit `VocabularyMismatch`; tokenizer and
+generation errors preserve their sources. Tests cover prompt-plus-generation
+cache growth, stop-token inclusion, size mismatch, empty prompts, sampled text,
+default EOS stopping and text-level stop strings.
+
+This is an adapter boundary, not full checkpoint tokenization: matching size
+alone does not prove token-ID compatibility. `LlamaSpec::tokenizer_metadata()`
+preserves the GGUF tokenizer model/pre labels, token strings, optional scores,
+optional int32 token types and optional merges, with array-type and length
+validation. Tests cover absent and present arrays plus malformed containers,
+elements and score/token-type length mismatches.
+
+## M2 — SentencePiece reference tokenizer
+
+Added `rci_tokenizer::SentencePieceTokenizer`, a score-ranked adjacent-merge BPE
+over caller-supplied pieces. It supports optional dummy-prefix whitespace,
+`<0xXX>` byte fallback, special-token classification, token/byte limits and
+explicit configuration errors. `LlamaSpec::sentence_piece_tokenizer()` builds it
+from preserved GGUF arrays when scores are present and the model label is
+`"llama"` or `"spm"`. Tests cover merge priority, whitespace round trips, byte
+fallback, unknown handling, specials, limits and malformed configurations, plus
+end-to-end `generate_text` with a model-derived tokenizer. No normalization or
+model-family pre-tokenization is applied, so this is not a full checkpoint
+compatibility claim.
+
+## M2 — GPT-2 byte-level BPE
+
+Added `rci_tokenizer::Gpt2BpeTokenizer`. It implements the standard
+byte-to-Unicode mapping, rank-ordered adjacent merges from `"<left> <right>"`
+strings, special-token classification, token/byte limits and explicit
+configuration errors. Merge operands and results must exist in the vocabulary;
+duplicate pairs are rejected. Tests cover ASCII and non-ASCII round trips,
+multi-word merges, specials, limits, missing pieces, malformed merges and
+unmapped decode characters. Input special-token strings and text normalization
+remain unsupported.
+
+## M2 — Llama RoPE metadata
+
+`LlamaSpec` parses optional `llama.rope.dimension_count`,
+`llama.rope.freq_base`, `llama.rope.scaling.type` and
+`llama.rope.scaling.factor`. Missing fields default to the full head width,
+base 10000 and unit position scale. Linear scaling maps the factor to the
+position divisor; other scaling types and invalid widths/bases/factors fail
+explicitly. `rope_config()` validates that the derived settings fit the model
+context and uses split-half pairing; `rope_config_with_layout` selects
+interleaved pairing explicitly because GGUF has no portable layout key. Tests
+cover defaults, linear scaling, invalid rotary width, unsupported scaling type
+and explicit layout selection.
+
 ## Next work
 
-Add bounded persistent KV cache ownership and incremental decoder state, then
-qualify a specific checkpoint/tokenizer mapping separately. Quantized execution,
-generation and performance qualification remain pending. Actual checkpoint/tokenizer provenance and inference qualification remain
-separate. Broader isolated pool scaling remains qualification work.
+Add in-graph dynamic batch resizing and model-family normalization and
+pre-tokenization. Add automatic rotary-layout detection for checkpoint families
+where it is well-defined, and support additional scaling types only with
+reference tests. Add packed session/pool support and
+multi-token graph variants. Actual checkpoint provenance and inference
+qualification remain separate.
+Quantized execution, generation, SIMD and performance qualification remain
+pending. Actual checkpoint/tokenizer provenance and inference qualification
+remain separate. Broader isolated pool scaling remains qualification work.

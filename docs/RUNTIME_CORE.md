@@ -25,8 +25,9 @@ cycles without a scheduler. Inputs can be shared by multiple operations.
 Output IDs may repeat or refer to original inputs without copying payloads.
 Empty plans and empty output lists are valid.
 
-Available operators cover seventeen built-in scalar implementations (the two
-head-shape operators share one copying reshape implementation):
+Available operators cover the built-in scalar implementations (head-shape
+operators share one copying reshape implementation, and quantized GEMV/embedding
+select format-specific candidates):
 
 | Operator | Input shapes | Inferred output |
 | --- | --- | --- |
@@ -35,15 +36,21 @@ head-shape operators share one copying reshape implementation):
 | Dot | Two equal `[N]` vectors | Rank-zero scalar |
 | GEMM | `[M,K]`, `[K,N]` | `[M,N]` |
 | GEMV | `[M,K]`, `[K]` | `[M]` |
+| QuantizedGEMV | `[K]`, packed weight `(M,K)` bound at execution | `[M]` |
+| QuantizedMatmul | `[T,K]`, packed weight `(M,K)` bound at execution | `[T,M]` |
 | RMSNorm | Two equal `[N]` vectors, finite positive epsilon | `[N]` |
 | Embedding | FP32 table `[V,D]`, separate token input of length T | `[T,D]` |
+| QuantizedEmbedding | packed `(V,D)` weight bound at execution, separate token input of length T | `[T,D]` |
 | SiLU | `[N]` | `[N]` |
 | SwiGLU | Equal gate/up `[N]` vectors | `[N]` |
 | Softmax | `[N]`, finite logits and negative-infinity masks | `[N]` |
 | CausalAttention | Q `[T,H,D]`, K `[S,G,D]`, V `[S,G,E]`, config | `[T,H,E]` |
+| CachedAttention | Q/K/V `[T,*,D]` plus a caller-borrowed KV cache | `[T,H,D]` |
+| CachedRope | `[T,H,D]` plus a caller-borrowed KV cache | `[T,H,D]` |
+| Flatten | any contiguous shape | `[elements]` |
 | AddRows / SwiGluRows | Equal `[T,D]` matrices | `[T,D]` |
 | RmsNormRows | `[T,D]`, shared weights `[D]`, finite positive epsilon | `[T,D]` |
-| SplitHeads | `[T,H*D]`, explicit positive H and D | `[T,H,D]` |
+| SplitHeads | `[H*D]` or `[T,H*D]`, explicit positive H and D | `[1,H,D]` or `[T,H,D]` |
 | MergeHeads | `[T,H,D]`, positive H and D | `[T,H*D]` |
 | RoPE | `[T,H,D]`, validated config and contiguous start position | `[T,H,D]` |
 
@@ -62,6 +69,44 @@ No input is mutated. An error drops private partial results; no partial executio
 is returned. Results are deterministic on the same kernel/build with identical
 inputs, subject to the documented FP32 behavior; cross-platform bit identity is
 not promised.
+
+## Packed weights
+
+`ExecutionPlan::new_with_packed_weights` accepts `PackedWeightShape` descriptors
+and `Operator::QuantizedGemv { weight }` nodes. The plan owns only shape
+metadata; the caller supplies matching `rci_quant::QuantizedMatrix` views to
+`execute_with_packed(inputs, tokens, packed, registry)`. Before any node runs,
+the packed-weight count and every matrix's `rows`/`cols` must match the plan.
+Construction rejects non-block-aligned column counts. A plan requiring packed
+weights rejects plain `execute` with `PackedWeightCount`, and sessions/pools
+remain FP32-only. Packed bytes are borrowed for one execution and are never
+decoded into plan-owned FP32 storage.
+
+## Cache-backed attention
+
+`Operator::CachedAttention { scale, context_length, layer }` takes current
+Q/K/V rows, stages K/V into the caller-borrowed `KvCache`, and attends over the
+committed prefix plus those staged rows. The query position is the cache
+position captured at execution, so one plan is reused for repeated decode steps.
+`execute_with_cache(inputs, tokens, packed, cache, registry)` preflights scale,
+context length, layer, cache shape, capacity and the absence of an unfinished
+transaction before running any node.
+
+`Operator::CachedRope { config }` applies the same rotary kernel with the
+cache's committed position as the contiguous start. It does not stage rows. A
+plan containing cached attention must still stage every cache layer; cached
+RoPE contributes no staged layer.
+
+Execution is transactional: successful plans commit every staged layer once;
+any error aborts all staged rows, leaving the committed prefix and cursor
+unchanged. Because `KvCache::commit` requires every cache layer, a plan using a
+multi-layer cache must stage each layer in the same execution. `CachedAttention`
+still uses the scalar causal-attention implementation and adds no new numerical
+path.
+
+`Operator::Flatten` copies any contiguous tensor into a rank-one tensor without
+changing element order. It uses the existing reshape kernel and is useful for
+squeezing a one-token `[1,D]` result back to `[D]`.
 
 `Execution` owns intermediate buffer slots and borrows its input array. `output(index)`
 returns a shared reference whose lifetime is bounded by the execution. Rust

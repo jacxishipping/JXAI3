@@ -87,7 +87,9 @@ impl<'a> Session<'a> {
         // Set failure state before fallible execution so no previous successful
         // result survives an error. No self-referential borrows are stored.
         self.state = SessionState::Failed;
-        let storage = self.plan.execute_storage(&inputs, &tokens, self.registry)?;
+        let storage = self
+            .plan
+            .execute_storage(&inputs, &tokens, &[], self.registry)?;
         self.inputs = inputs;
         self.tokens = tokens;
         self.storage = Some(storage);

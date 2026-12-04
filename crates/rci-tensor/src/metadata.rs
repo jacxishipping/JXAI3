@@ -6,13 +6,26 @@ pub enum QuantizationFormat {
     Q8_0,
 }
 
-/// Placeholder only. Block sizes remain unknown until format validation exists.
-/// Neither format can currently construct TensorMetadata or a storage view.
+/// Block layout exposed by a packed format. `TensorMetadata` accepts only
+/// contiguous, last-dimension-aligned shapes; it never presents packed blocks as
+/// scalar element storage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct QuantizedBlockMetadata {
     pub format: QuantizationFormat,
     pub elements_per_block: Option<usize>,
     pub encoded_bytes_per_block: Option<usize>,
+}
+
+impl QuantizationFormat {
+    pub const fn elements_per_block(self) -> usize {
+        32
+    }
+    pub const fn encoded_bytes_per_block(self) -> usize {
+        match self {
+            Self::Q4_0 => 18,
+            Self::Q8_0 => 34,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,12 +52,23 @@ impl DType {
         }
     }
 
+    /// Block `(elements, encoded bytes)` for packed formats.
+    pub const fn quantized_layout(self) -> Option<(usize, usize)> {
+        match self {
+            Self::Quantized(format) => Some((
+                format.elements_per_block(),
+                format.encoded_bytes_per_block(),
+            )),
+            _ => None,
+        }
+    }
+
     pub const fn quantized_block_metadata(self) -> Option<QuantizedBlockMetadata> {
         match self {
             Self::Quantized(format) => Some(QuantizedBlockMetadata {
                 format,
-                elements_per_block: None,
-                encoded_bytes_per_block: None,
+                elements_per_block: Some(format.elements_per_block()),
+                encoded_bytes_per_block: Some(format.encoded_bytes_per_block()),
             }),
             _ => None,
         }
@@ -141,6 +165,9 @@ impl TensorMetadata {
                 dimensions: shape.rank(),
                 strides: strides.len(),
             });
+        }
+        if let Some((block_elements, block_bytes)) = dtype.quantized_layout() {
+            return strided_quantized(dtype, shape, strides, block_elements, block_bytes);
         }
         let element_size = dtype
             .element_size()
@@ -259,4 +286,48 @@ impl TensorMetadata {
         }
         true
     }
+}
+
+fn strided_quantized(
+    dtype: DType,
+    shape: TensorShape,
+    strides: &[usize],
+    block_elements: usize,
+    block_bytes: usize,
+) -> Result<TensorMetadata, TensorError> {
+    // Packed blocks have no scalar element stride. Only row-major contiguous
+    // storage is representable; adjacent packed blocks occupy `block_bytes`.
+    let mut expected = 1usize;
+    let mut contiguous = true;
+    if !shape.is_empty() {
+        for (&d, &s) in shape.dimensions.iter().zip(strides).rev() {
+            if d > 1 && s != expected {
+                contiguous = false;
+            }
+            expected = expected
+                .checked_mul(d)
+                .ok_or(TensorError::ArithmeticOverflow)?;
+        }
+    }
+    if !contiguous {
+        return Err(TensorError::UnsupportedDType(dtype));
+    }
+    let elements = shape.elements;
+    if elements % block_elements != 0 {
+        return Err(TensorError::UnalignedQuantizedShape {
+            elements,
+            block_elements,
+        });
+    }
+    let byte_len = (elements / block_elements)
+        .checked_mul(block_bytes)
+        .ok_or(TensorError::ArithmeticOverflow)?;
+    Ok(TensorMetadata {
+        dtype,
+        shape,
+        strides: strides.to_vec(),
+        layout: Layout::Contiguous,
+        logical_byte_len: byte_len,
+        storage_byte_len: byte_len,
+    })
 }

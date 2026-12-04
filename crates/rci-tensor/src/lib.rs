@@ -1,8 +1,9 @@
 //! Checked tensor metadata, owning native scalar storage and borrowed typed views.
 //!
 //! Strides are nonnegative and measured in elements. Rank-zero shapes are
-//! scalars; a shape with any zero dimension is empty. Packed quantization is a
-//! metadata placeholder and cannot be interpreted as ordinary scalar storage.
+//! scalars; a shape with any zero dimension is empty. Packed quantization exposes
+//! block sizing for contiguous, block-aligned shapes but is never interpreted as
+//! ordinary scalar storage.
 //!
 //! ```
 //! use rci_tensor::{DType, TensorMetadata, TensorShape, TensorViewMut};
@@ -49,6 +50,10 @@ pub enum TensorError {
         limit: u64,
     },
     UnsupportedDType(DType),
+    UnalignedQuantizedShape {
+        elements: usize,
+        block_elements: usize,
+    },
     DTypeMismatch {
         expected: DType,
         actual: DType,
@@ -90,6 +95,13 @@ impl std::fmt::Display for TensorError {
             Self::UnsupportedDType(dtype) => {
                 write!(f, "storage layout for {dtype:?} is not implemented")
             }
+            Self::UnalignedQuantizedShape {
+                elements,
+                block_elements,
+            } => write!(
+                f,
+                "quantized shape has {elements} elements, not a multiple of {block_elements}"
+            ),
             Self::DTypeMismatch { expected, actual } => write!(
                 f,
                 "tensor dtype {expected:?} does not match storage dtype {actual:?}"

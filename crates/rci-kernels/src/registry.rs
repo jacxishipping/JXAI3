@@ -29,6 +29,10 @@ pub enum Operation {
     Dot,
     Gemm,
     Gemv,
+    QuantizedDot,
+    QuantizedMatvec,
+    QuantizedMatmul,
+    QuantizedEmbedding,
     RmsNorm,
     Embedding,
     Silu,
@@ -126,6 +130,40 @@ pub enum Request<'a, 'data> {
         x: &'a TensorView<'data, f32>,
         out: &'a mut TensorViewMut<'data, f32>,
     },
+    /// Dot product of one packed row with a contiguous FP32 vector.
+    QuantizedDot {
+        format: crate::QuantType,
+        row: &'a [u8],
+        x: &'a TensorView<'data, f32>,
+    },
+    /// Matrix-vector product over packed rows with contiguous FP32 operands.
+    QuantizedMatvec {
+        format: crate::QuantType,
+        matrix: &'a [u8],
+        rows: usize,
+        cols: usize,
+        x: &'a TensorView<'data, f32>,
+        out: &'a mut TensorViewMut<'data, f32>,
+    },
+    /// Row-wise matrix-matrix product over packed rows with contiguous FP32
+    /// operands: `[tokens, cols]` times `(rows, cols)` to `[tokens, rows]`.
+    QuantizedMatmul {
+        format: crate::QuantType,
+        matrix: &'a [u8],
+        rows: usize,
+        cols: usize,
+        x: &'a TensorView<'data, f32>,
+        out: &'a mut TensorViewMut<'data, f32>,
+    },
+    /// Gather `ids.len()` rows from one packed `(rows, cols)` matrix.
+    QuantizedEmbedding {
+        format: crate::QuantType,
+        matrix: &'a [u8],
+        rows: usize,
+        cols: usize,
+        ids: &'a [u32],
+        out: &'a mut TensorViewMut<'data, f32>,
+    },
     RmsNorm {
         input: &'a TensorView<'data, f32>,
         weight: &'a TensorView<'data, f32>,
@@ -152,7 +190,25 @@ impl Request<'_, '_> {
             Self::Dot { .. } => Operation::Dot,
             Self::Gemm { .. } => Operation::Gemm,
             Self::Gemv { .. } => Operation::Gemv,
+            Self::QuantizedDot { .. } => Operation::QuantizedDot,
+            Self::QuantizedMatvec { .. } => Operation::QuantizedMatvec,
+            Self::QuantizedMatmul { .. } => Operation::QuantizedMatmul,
+            Self::QuantizedEmbedding { .. } => Operation::QuantizedEmbedding,
             Self::RmsNorm { .. } => Operation::RmsNorm,
+        }
+    }
+    /// Requested operand storage precision, used to reject format-specific
+    /// quantized candidates. FP32 requests leave this unset.
+    fn precision(&self) -> Option<Precision> {
+        match self {
+            Self::QuantizedDot { format, .. }
+            | Self::QuantizedMatvec { format, .. }
+            | Self::QuantizedMatmul { format, .. }
+            | Self::QuantizedEmbedding { format, .. } => Some(match format {
+                crate::QuantType::Q4_0 => Precision::Q4_0,
+                crate::QuantType::Q8_0 => Precision::Q8_0,
+            }),
+            _ => None,
         }
     }
     fn workspace_bytes(&self) -> Result<usize, KernelError> {
@@ -222,6 +278,14 @@ impl Request<'_, '_> {
                 (x.metadata(), x.alignment().bytes()),
                 (out.metadata(), out.alignment().bytes()),
             ],
+            Self::QuantizedDot { x, .. } => vec![(x.metadata(), x.alignment().bytes())],
+            Self::QuantizedMatvec { x, out, .. } | Self::QuantizedMatmul { x, out, .. } => vec![
+                (x.metadata(), x.alignment().bytes()),
+                (out.metadata(), out.alignment().bytes()),
+            ],
+            Self::QuantizedEmbedding { out, .. } => {
+                vec![(out.metadata(), out.alignment().bytes())]
+            }
             Self::RmsNormRows {
                 input, weight, out, ..
             }
@@ -376,6 +440,76 @@ impl Request<'_, '_> {
                     reduction_size: k,
                 })
             }
+            Self::QuantizedDot { format, row, x } => {
+                let n = validation::quantized_row(*format, row, x.metadata())?;
+                Ok(Workload {
+                    dimensions: vec![n],
+                    reduction_size: n,
+                })
+            }
+            Self::QuantizedMatvec {
+                format,
+                matrix,
+                rows,
+                cols,
+                x,
+                out,
+            } => {
+                validation::quantized_matvec(
+                    *format,
+                    matrix,
+                    *rows,
+                    *cols,
+                    x.metadata(),
+                    out.metadata(),
+                )?;
+                Ok(Workload {
+                    dimensions: vec![*rows, *cols],
+                    reduction_size: *cols,
+                })
+            }
+            Self::QuantizedMatmul {
+                format,
+                matrix,
+                rows,
+                cols,
+                x,
+                out,
+            } => {
+                let tokens = validation::quantized_matmul(
+                    *format,
+                    matrix,
+                    *rows,
+                    *cols,
+                    x.metadata(),
+                    out.metadata(),
+                )?;
+                Ok(Workload {
+                    dimensions: vec![*rows, tokens, *cols],
+                    reduction_size: *cols,
+                })
+            }
+            Self::QuantizedEmbedding {
+                format,
+                matrix,
+                rows,
+                cols,
+                ids,
+                out,
+            } => {
+                validation::quantized_embedding(
+                    *format,
+                    matrix,
+                    *rows,
+                    *cols,
+                    ids,
+                    out.metadata(),
+                )?;
+                Ok(Workload {
+                    dimensions: vec![*rows, ids.len(), *cols],
+                    reduction_size: *cols,
+                })
+            }
             Self::RmsNorm {
                 input,
                 weight,
@@ -412,6 +546,8 @@ pub enum LayoutSupport {
 pub enum Precision {
     F32,
     F64,
+    Q4_0,
+    Q8_0,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -419,9 +555,11 @@ pub enum Threading {
     SingleThreaded,
 }
 
-/// Descriptor attached to an internal executable candidate. No quantized or
-/// non-FP32 storage entry points exist yet. Attention accumulates in f64. Required features mean process usability,
-/// including OS state; raw hardware advertisement never establishes eligibility.
+/// Descriptor attached to an internal executable candidate. Quantized candidates
+/// advertise their packed storage in `dtype` and always expose FP32 vector
+/// operands and accumulation. Attention accumulates in f64. Required features
+/// mean process usability, including OS state; raw hardware advertisement never
+/// establishes eligibility.
 #[derive(Debug, Clone, Serialize)]
 pub struct KernelDescriptor {
     pub id: &'static str,
@@ -459,6 +597,7 @@ pub enum Rejection {
     FeatureNotUsable(&'static str),
     Layout,
     Alignment,
+    DType,
     Shape,
     WorkspaceUnavailable,
 }
@@ -525,7 +664,7 @@ impl KernelRegistry {
             (Operation::Reshape, "scalar.f32.reshape"),
             (Operation::CausalAttention, "scalar.f32.causal_attention"),
         ];
-        let candidates: Vec<_> = operations
+        let mut candidates: Vec<_> = operations
             .into_iter()
             .map(|(operation, id)| Candidate {
                 descriptor: KernelDescriptor {
@@ -555,6 +694,60 @@ impl KernelRegistry {
                 execute: execute_scalar,
             })
             .collect();
+        for (operation, dtype, id) in [
+            (Operation::QuantizedDot, Precision::Q4_0, "scalar.q4_0.dot"),
+            (Operation::QuantizedDot, Precision::Q8_0, "scalar.q8_0.dot"),
+            (
+                Operation::QuantizedMatvec,
+                Precision::Q4_0,
+                "scalar.q4_0.matvec",
+            ),
+            (
+                Operation::QuantizedMatvec,
+                Precision::Q8_0,
+                "scalar.q8_0.matvec",
+            ),
+            (
+                Operation::QuantizedMatmul,
+                Precision::Q4_0,
+                "scalar.q4_0.matmul",
+            ),
+            (
+                Operation::QuantizedMatmul,
+                Precision::Q8_0,
+                "scalar.q8_0.matmul",
+            ),
+            (
+                Operation::QuantizedEmbedding,
+                Precision::Q4_0,
+                "scalar.q4_0.embedding",
+            ),
+            (
+                Operation::QuantizedEmbedding,
+                Precision::Q8_0,
+                "scalar.q8_0.embedding",
+            ),
+        ] {
+            candidates.push(Candidate {
+                descriptor: KernelDescriptor {
+                    id,
+                    operation,
+                    backend: Backend::Scalar,
+                    dtype,
+                    accumulation: Precision::F32,
+                    architecture: None,
+                    required_features: &[],
+                    layouts: LayoutSupport::Contiguous,
+                    alignment: 1,
+                    reduction_multiple: rci_quant::QK,
+                    accepts_empty: true,
+                    workspace_bytes: 0,
+                    threading: Threading::SingleThreaded,
+                    priority: 0,
+                },
+                execute: execute_scalar,
+            });
+        }
         let mut hardware = HardwareInfo::detect();
         hardware.compiled_kernels = candidates
             .iter()
@@ -591,6 +784,7 @@ impl KernelRegistry {
         let workload = request.validate()?;
         let operands = request.operands();
         let operation = request.operation();
+        let precision = request.precision();
         let mut reports = Vec::new();
         let mut selected: Option<usize> = None;
         for (index, candidate) in self.candidates.iter().enumerate() {
@@ -598,7 +792,7 @@ impl KernelRegistry {
             if d.operation != operation {
                 continue;
             }
-            let rejections = eligibility(d, &self.hardware, &workload, &operands);
+            let rejections = eligibility(d, &self.hardware, &workload, &operands, precision);
             let eligible = rejections.is_empty();
             reports.push(CandidateReport {
                 id: d.id,
@@ -633,8 +827,12 @@ fn eligibility(
     hardware: &HardwareInfo,
     workload: &Workload,
     operands: &[(&TensorMetadata, usize)],
+    precision: Option<Precision>,
 ) -> Vec<Rejection> {
     let mut failures = Vec::new();
+    if precision.is_some_and(|precision| d.dtype != precision) {
+        failures.push(Rejection::DType);
+    }
     if d.architecture.is_some_and(|a| a != hardware.architecture) {
         failures.push(Rejection::Architecture);
     }
@@ -708,6 +906,109 @@ fn execute_scalar(request: Request<'_, '_>) -> Result<Option<f32>, KernelError> 
         Request::Dot { a, b } => return scalar::dot(a, b).map(Some),
         Request::Gemm { a, b, out } => scalar::gemm(a, b, out)?,
         Request::Gemv { a, x, out } => scalar::gemv(a, x, out)?,
+        Request::QuantizedDot { format, row, x } => {
+            let x = x.as_contiguous_slice().ok_or(KernelError::InvalidLayout {
+                operation: "quantized_dot",
+            })?;
+            return rci_quant::dot(format, row, x)
+                .map(Some)
+                .map_err(KernelError::from);
+        }
+        Request::QuantizedMatvec {
+            format,
+            matrix,
+            rows,
+            cols,
+            x,
+            out,
+        } => {
+            let x = x.as_contiguous_slice().ok_or(KernelError::InvalidLayout {
+                operation: "quantized_matvec",
+            })?;
+            let out = out
+                .as_contiguous_slice_mut()
+                .ok_or(KernelError::InvalidLayout {
+                    operation: "quantized_matvec",
+                })?;
+            rci_quant::matvec(format, matrix, rows, cols, x, out)?;
+        }
+        Request::QuantizedMatmul {
+            format,
+            matrix,
+            rows,
+            cols,
+            x,
+            out,
+        } => {
+            let token_count = x.metadata().shape().dimensions()[0];
+            let x = x.as_contiguous_slice().ok_or(KernelError::InvalidLayout {
+                operation: "quantized_matmul",
+            })?;
+            let out = out
+                .as_contiguous_slice_mut()
+                .ok_or(KernelError::InvalidLayout {
+                    operation: "quantized_matmul",
+                })?;
+            for token in 0..token_count {
+                let start_x = token
+                    .checked_mul(cols)
+                    .ok_or(rci_quant::QuantError::ArithmeticOverflow)?;
+                let end_x = start_x
+                    .checked_add(cols)
+                    .ok_or(rci_quant::QuantError::ArithmeticOverflow)?;
+                let start_out = token
+                    .checked_mul(rows)
+                    .ok_or(rci_quant::QuantError::ArithmeticOverflow)?;
+                let end_out = start_out
+                    .checked_add(rows)
+                    .ok_or(rci_quant::QuantError::ArithmeticOverflow)?;
+                rci_quant::matvec(
+                    format,
+                    matrix,
+                    rows,
+                    cols,
+                    &x[start_x..end_x],
+                    &mut out[start_out..end_out],
+                )?;
+            }
+        }
+        Request::QuantizedEmbedding {
+            format,
+            matrix,
+            rows,
+            cols,
+            ids,
+            out,
+        } => {
+            let out = out
+                .as_contiguous_slice_mut()
+                .ok_or(KernelError::InvalidLayout {
+                    operation: "quantized_embedding",
+                })?;
+            let row_bytes = rci_quant::row_bytes(format, cols)?;
+            for (index, &id) in ids.iter().enumerate() {
+                let id = usize::try_from(id).ok().filter(|&id| id < rows).ok_or(
+                    KernelError::InvalidEmbeddingId {
+                        index,
+                        id,
+                        vocabulary: rows,
+                    },
+                )?;
+                let start = id
+                    .checked_mul(row_bytes)
+                    .ok_or(rci_quant::QuantError::ArithmeticOverflow)?;
+                let end = start
+                    .checked_add(row_bytes)
+                    .ok_or(rci_quant::QuantError::ArithmeticOverflow)?;
+                let start_out = index
+                    .checked_mul(cols)
+                    .ok_or(rci_quant::QuantError::ArithmeticOverflow)?;
+                let end_out = start_out
+                    .checked_add(cols)
+                    .ok_or(rci_quant::QuantError::ArithmeticOverflow)?;
+                rci_quant::dequantize(format, &matrix[start..end], &mut out[start_out..end_out])?;
+            }
+        }
         Request::RmsNorm {
             input,
             weight,
@@ -830,13 +1131,25 @@ mod tests {
         let mut c = candidate();
         c.descriptor.accepts_empty = false;
         assert!(
-            eligibility(&c.descriptor, &registry.hardware, &workload, &[(&meta, 4)])
-                .contains(&Rejection::Shape)
+            eligibility(
+                &c.descriptor,
+                &registry.hardware,
+                &workload,
+                &[(&meta, 4)],
+                None,
+            )
+            .contains(&Rejection::Shape)
         );
         c.descriptor.accepts_empty = true;
         c.descriptor.reduction_multiple = 0;
         c.descriptor.alignment = 3;
-        let rejections = eligibility(&c.descriptor, &registry.hardware, &workload, &[(&meta, 4)]);
+        let rejections = eligibility(
+            &c.descriptor,
+            &registry.hardware,
+            &workload,
+            &[(&meta, 4)],
+            None,
+        );
         assert!(rejections.contains(&Rejection::Shape));
         assert!(rejections.contains(&Rejection::Alignment));
     }

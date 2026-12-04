@@ -1,7 +1,14 @@
-//! Token-ID validation and tokenizer contracts. The byte tokenizer is a synthetic
-//! UTF-8 fixture, not a GGUF/BPE/SentencePiece model tokenizer.
+//! Token-ID validation, tokenizer contracts, a synthetic UTF-8 byte fixture, a
+//! reference SentencePiece-style BPE and a GPT-2-style byte-level BPE over
+//! caller-supplied pieces. The byte fixture is not a checkpoint tokenizer; the
+//! real BPE types do not normalize text or apply model-family pre-tokenization.
 
 #![deny(unsafe_code)]
+
+mod bpe;
+mod spm;
+pub use bpe::Gpt2BpeTokenizer;
+pub use spm::SentencePieceTokenizer;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TokenId(pub u32);
@@ -100,6 +107,21 @@ pub enum TokenizerError {
     InvalidUtf8,
     ArithmeticOverflow,
     AllocationFailed,
+    MissingScores,
+    UnsupportedModel(String),
+    DuplicateToken(String),
+    ScoreLengthMismatch { expected: usize, actual: usize },
+    TokenTypeLengthMismatch { expected: usize, actual: usize },
+    NonFiniteScore(usize),
+    InvalidTokenType { index: usize, kind: i32 },
+    InvalidByteToken(usize),
+    EmptyToken(usize),
+    UnencodableCharacter(char),
+    InvalidMerge(usize),
+    DuplicateMerge(usize),
+    MergePieceMissing { index: usize, piece: String },
+    MissingPiece(String),
+    UnmappedPiece { index: usize, character: char },
 }
 impl std::fmt::Display for TokenizerError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -121,6 +143,48 @@ impl std::fmt::Display for TokenizerError {
             Self::InvalidUtf8 => write!(f, "decoded token bytes are not UTF-8"),
             Self::ArithmeticOverflow => write!(f, "tokenizer size overflow"),
             Self::AllocationFailed => write!(f, "cannot allocate tokenizer output"),
+            Self::MissingScores => write!(f, "tokenizer scores are required"),
+            Self::UnsupportedModel(model) => {
+                write!(f, "unsupported tokenizer model {model:?}")
+            }
+            Self::DuplicateToken(piece) => write!(f, "duplicate token piece {piece:?}"),
+            Self::ScoreLengthMismatch { expected, actual } => {
+                write!(f, "tokenizer has {actual} scores but {expected} pieces")
+            }
+            Self::TokenTypeLengthMismatch { expected, actual } => write!(
+                f,
+                "tokenizer has {actual} token types but {expected} pieces"
+            ),
+            Self::NonFiniteScore(index) => {
+                write!(f, "tokenizer score at index {index} is not finite")
+            }
+            Self::InvalidTokenType { index, kind } => {
+                write!(f, "tokenizer type {kind} at index {index} is invalid")
+            }
+            Self::InvalidByteToken(index) => {
+                write!(f, "byte token at index {index} has no <0xXX> form")
+            }
+            Self::EmptyToken(index) => write!(f, "token piece at index {index} is empty"),
+            Self::UnencodableCharacter(ch) => {
+                write!(f, "character {ch:?} has no token or byte fallback")
+            }
+            Self::InvalidMerge(index) => {
+                write!(f, "merge at index {index} is not a `<left> <right>` pair")
+            }
+            Self::DuplicateMerge(index) => {
+                write!(f, "merge at index {index} duplicates an earlier pair")
+            }
+            Self::MergePieceMissing { index, piece } => {
+                write!(
+                    f,
+                    "merge at index {index} references missing piece {piece:?}"
+                )
+            }
+            Self::MissingPiece(piece) => write!(f, "text produced missing piece {piece:?}"),
+            Self::UnmappedPiece { index, character } => write!(
+                f,
+                "token {index} contains byte-mapping character {character:?} outside the map"
+            ),
         }
     }
 }

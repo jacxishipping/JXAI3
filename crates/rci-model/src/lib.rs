@@ -1,7 +1,28 @@
-//! Validated abstract decoder metadata. This is not a model loader or an
-//! architecture compatibility claim; no weights or executable model are owned.
+//! Validated decoder metadata, bounded tensor decoding and checked Llama plans.
+//! This is not an architecture compatibility claim; it can decode validated
+//! GGUF tensor ranges, build per-layer and full-model plans over borrowed packed
+//! projections, and run greedy single-token decode over a persistent KV cache.
 
 #![deny(unsafe_code)]
+
+mod generate;
+mod llama;
+mod plan;
+mod text;
+mod weights;
+pub use generate::{
+    BatchPrefillError, BatchPrefillOptions, GenerationError, GreedyOptions, LlamaDecoder,
+    PenaltyOptions, Sampler, SamplingOptions, greedy_decode, greedy_generate,
+    greedy_generate_batched, greedy_token, prefill, prefill_batch, sample_decode, sample_generate,
+    sample_generate_batched, stop_reached,
+};
+pub use llama::{
+    GgufTokenizerMetadata, LlamaError, LlamaLayerWeights, LlamaRopeSpec, LlamaSpec, LlamaWeights,
+    PackedLlamaLayer, PackedLlamaWeights,
+};
+pub use plan::{LlamaBatchPlan, LlamaFfnPlan, LlamaLayerError, LlamaLayerPlan, LlamaModelPlan};
+pub use text::{GeneratedText, TextGenerationError, TextOptions, generate_text};
+pub use weights::{WeightError, decode_tensor, packed_matrix};
 
 use rci_tokenizer::{TokenId, TokenizerError, Vocabulary};
 

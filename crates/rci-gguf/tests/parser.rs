@@ -173,7 +173,7 @@ fn unsupported_versions_magic_and_types_fail_explicitly() {
         );
     }
     assert!(parse(b"FUGG\x03\0\0\0").is_err());
-    for type_id in [2, 8, 31, u32::MAX] {
+    for type_id in [3, 6, 7, 31, u32::MAX] {
         let mut out = header(3, 1, 0);
         tensor(&mut out, "quant", &[32], type_id, 0);
         assert!(
@@ -199,6 +199,24 @@ fn unpacked_tensor_types_have_explicit_byte_sizes() {
         pad(&mut out, 32);
         out.resize(out.len() + 3 * size, 0);
         assert_eq!(parse(&out).unwrap().tensors[0].byte_len, (3 * size) as u64);
+    }
+}
+
+#[test]
+fn q4_0_and_q8_0_tensors_validate_block_alignment_and_bytes() {
+    for (id, block_bytes) in [(2u32, 18u64), (8, 34)] {
+        let mut out = header(3, 1, 0);
+        tensor(&mut out, "quant", &[32, 2], id, 0);
+        pad(&mut out, 32);
+        out.resize(out.len() + 2 * block_bytes as usize, 0);
+        let info = parse(&out).unwrap();
+        assert_eq!(info.tensors[0].dimensions, [32, 2]);
+        assert_eq!(info.tensors[0].byte_len, 2 * block_bytes);
+
+        let mut unaligned = header(3, 1, 0);
+        tensor(&mut unaligned, "quant", &[3], id, 0);
+        pad(&mut unaligned, 32);
+        assert!(parse(&unaligned).is_err());
     }
 }
 

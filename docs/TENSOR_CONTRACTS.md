@@ -52,10 +52,12 @@ prevents an external type from claiming a mismatched dtype. F16 and BF16 have
 metadata byte sizes but no typed view implementation yet. Raw bytes cannot be
 passed off as float or quantized values.
 
-Q4_0 and Q8_0 names and optional block-size fields are placeholders. Their
-block descriptors return unknown sizes and TensorMetadata rejects both formats,
-including for empty tensors. Format-specific scale/minimum validation,
-block layout sizes and decoding belong to the quantization milestone.
+Q4_0 and Q8_0 describe 32-element blocks of 18 and 34 encoded bytes. For these
+packed dtypes, TensorMetadata accepts only contiguous row-major shapes whose
+element count is block-aligned, computes logical/storage bytes from block
+count, and rejects strided layouts and unaligned shapes explicitly. Packed
+metadata is never a scalar storage view. Scale/minimum content validation and
+decoding live in `rci-quant`.
 
 Tests cover scalar/empty dimensions, rank and dtype errors, overflow, padding,
 transposition, broadcasts, overlap, alignment, bounds and unsupported formats.

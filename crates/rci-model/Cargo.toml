@@ -1,6 +1,6 @@
 [package]
 name = "rci-model"
-description = "Validated abstract decoder metadata and architecture support boundary."
+description = "Validated decoder metadata, bounded tensor decoding, Llama plan construction and greedy decode."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -11,3 +11,8 @@ workspace = true
 
 [dependencies]
 rci-tokenizer = { path = "../rci-tokenizer" }
+rci-gguf = { path = "../rci-gguf" }
+rci-quant = { path = "../rci-quant" }
+rci-tensor = { path = "../rci-tensor" }
+rci-runtime = { path = "../rci-runtime" }
+rci-kernels = { path = "../rci-kernels" }

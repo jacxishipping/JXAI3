@@ -22,10 +22,11 @@ JSON. Convert using f32::from_bits or f64::from_bits when numeric values are
 needed. Empty arrays retain their element type.
 
 Tensor types F32, F16, BF16, I8, I16, I32, I64 and F64 have explicit byte sizes.
-Every other type, including Q4/Q8, fails with UnsupportedTensorType carrying the
-tensor name and type ID. Inspection does not claim execution support for any
-of these dtypes or for the architecture string in metadata. No model graph or
-compatibility validation is implemented yet.
+Q4_0 and Q8_0 directories are recognized: dimension zero must be a multiple of
+32 and byte lengths use the block encodings from `rci-quant`. Other quantized
+types fail with UnsupportedTensorType carrying the tensor name and type ID.
+Inspection does not claim execution support for any dtype or for the architecture
+string in metadata. No model graph or compatibility validation is implemented yet.
 
 Dimensions are preserved in GGUF order: dimension zero varies fastest. This
 is different from the tensor crate's row-major dimension order. No implicit
@@ -81,10 +82,10 @@ establish exhaustive parser safety.
 
 ## Validation and format sources
 
-Sixteen parser tests cover valid v2/v3 fixtures, all metadata tags, unpacked types,
-alignment overrides, invalid shapes and ranges, overlaps, unsupported formats,
-resource limits, malformed strings/keys/bools, nested arrays and truncation at
-every byte of a valid fixture. Three property tests exercise random bytes,
+Seventeen parser tests cover valid v2/v3 fixtures, all metadata tags, unpacked
+types, Q4_0/Q8_0 block sizing, alignment overrides, invalid shapes and ranges,
+overlaps, unsupported formats, resource limits, malformed strings/keys/bools,
+nested arrays and truncation at every byte of a valid fixture. Three property tests exercise random bytes,
 mutations of valid directories, and structured nested arrays with exact value
 budgets and truncations. A separate cross-crate integration test reads an owned
 GGUF snapshot, decodes FP32 ranges with explicit dimension reversal, validates

@@ -153,18 +153,44 @@ fn wrong_dtype_and_stride_rank_fail_explicitly() {
 }
 
 #[test]
-fn packed_formats_are_never_treated_as_scalar_slices() {
-    for format in [QuantizationFormat::Q4_0, QuantizationFormat::Q8_0] {
+fn packed_formats_expose_blocks_but_never_scalar_slices() {
+    for (format, bytes) in [
+        (QuantizationFormat::Q4_0, 18),
+        (QuantizationFormat::Q8_0, 34),
+    ] {
         let dtype = DType::Quantized(format);
         assert_eq!(dtype.element_size(), None);
+        assert_eq!(dtype.quantized_layout(), Some((32, bytes)));
         let block = dtype.quantized_block_metadata().unwrap();
         assert_eq!(block.format, format);
-        assert_eq!(block.elements_per_block, None);
-        assert_eq!(block.encoded_bytes_per_block, None);
+        assert_eq!(block.elements_per_block, Some(32));
+        assert_eq!(block.encoded_bytes_per_block, Some(bytes));
+
+        let metadata = TensorMetadata::contiguous(dtype, shape(&[32])).unwrap();
+        assert_eq!(metadata.logical_byte_len(), bytes);
+        assert_eq!(metadata.storage_byte_len(), bytes);
+        assert_eq!(metadata.layout(), Layout::Contiguous);
+        let long = TensorMetadata::contiguous(dtype, shape(&[2, 32])).unwrap();
+        assert_eq!(long.storage_byte_len(), 2 * bytes);
+
         assert_eq!(
-            TensorMetadata::contiguous(dtype, shape(&[32])),
+            TensorMetadata::contiguous(dtype, shape(&[3])),
+            Err(TensorError::UnalignedQuantizedShape {
+                elements: 3,
+                block_elements: 32
+            })
+        );
+        assert_eq!(
+            TensorMetadata::strided(dtype, shape(&[2, 32]), &[64, 1]),
             Err(TensorError::UnsupportedDType(dtype))
         );
+        assert!(matches!(
+            TensorView::new(&[0u8; 18], metadata),
+            Err(TensorError::DTypeMismatch {
+                expected,
+                actual: DType::U8
+            }) if expected == dtype
+        ));
     }
     for dtype in [DType::F16, DType::BF16] {
         let metadata = TensorMetadata::contiguous(dtype, shape(&[2])).unwrap();

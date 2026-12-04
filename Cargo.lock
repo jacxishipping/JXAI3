@@ -441,6 +441,7 @@ dependencies = [
  "proptest",
  "rci-kernels",
  "rci-memory",
+ "rci-quant",
  "rci-tensor",
  "serde",
  "serde_json",
@@ -462,6 +463,7 @@ version = "0.1.0"
 dependencies = [
  "rci-attention",
  "rci-hardware",
+ "rci-quant",
  "rci-tensor",
  "serde",
  "serde_json",
@@ -479,18 +481,28 @@ dependencies = [
 name = "rci-model"
 version = "0.1.0"
 dependencies = [
+ "rci-gguf",
+ "rci-kernels",
+ "rci-quant",
+ "rci-runtime",
+ "rci-tensor",
  "rci-tokenizer",
 ]
 
 [[package]]
 name = "rci-quant"
 version = "0.1.0"
+dependencies = [
+ "proptest",
+]
 
 [[package]]
 name = "rci-runtime"
 version = "0.1.0"
 dependencies = [
+ "rci-attention",
  "rci-kernels",
+ "rci-quant",
  "rci-tensor",
 ]
 

@@ -22,6 +22,7 @@
 #![deny(unsafe_code)]
 
 pub use rci_attention::{AttentionError, CausalConfig};
+pub use rci_quant::QuantType;
 pub mod registry;
 pub mod rope;
 pub mod rows;
@@ -43,6 +44,7 @@ pub enum KernelError {
         operation: &'static str,
     },
     Attention(AttentionError),
+    Quantized(rci_quant::QuantError),
     InvalidRopeConfig(&'static str),
     InvalidRopePosition {
         index: usize,
@@ -100,6 +102,7 @@ impl std::fmt::Display for KernelError {
             ),
             Self::RopePositionOverflow => write!(f, "RoPE position range overflows u32"),
             Self::Attention(source) => write!(f, "causal attention: {source}"),
+            Self::Quantized(source) => write!(f, "quantized kernel: {source}"),
             Self::InvalidLayout { operation } => {
                 write!(f, "{operation} requires contiguous operands")
             }
@@ -111,8 +114,14 @@ impl std::error::Error for KernelError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Attention(source) => Some(source),
+            Self::Quantized(source) => Some(source),
             _ => None,
         }
+    }
+}
+impl From<rci_quant::QuantError> for KernelError {
+    fn from(source: rci_quant::QuantError) -> Self {
+        Self::Quantized(source)
     }
 }
 impl From<AttentionError> for KernelError {

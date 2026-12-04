@@ -1,0 +1,176 @@
+use rci_kernels::registry::KernelRegistry;
+use rci_quant::{QuantType, QuantizedMatrix};
+use rci_runtime::{
+    ExecutionPlan, Node, Operator, PackedWeightShape, PlanLimits, RuntimeError, TensorId,
+};
+use rci_tensor::{OwnedTensor, TensorShape};
+
+fn q4_row(packed: u8) -> Vec<u8> {
+    let mut row = 0x3C00u16.to_le_bytes().to_vec();
+    row.extend_from_slice(&[packed; 16]);
+    row
+}
+
+fn q8_row(value: u8) -> Vec<u8> {
+    let mut row = 0x3C00u16.to_le_bytes().to_vec();
+    row.extend_from_slice(&[value; 32]);
+    row
+}
+
+fn plan(input: usize, weight: PackedWeightShape) -> ExecutionPlan {
+    ExecutionPlan::new_with_packed_weights(
+        &[TensorShape::new(&[input]).unwrap()],
+        &[],
+        &[weight],
+        vec![Node {
+            operator: Operator::QuantizedGemv { weight: 0 },
+            inputs: vec![TensorId(0)],
+        }],
+        vec![TensorId(1)],
+        PlanLimits::default(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn packed_gemv_uses_the_borrowed_matrix_and_reports_dispatch() {
+    let plan = plan(32, PackedWeightShape { rows: 2, cols: 32 });
+    let input =
+        OwnedTensor::from_vec(TensorShape::new(&[32]).unwrap(), vec![1f32; 32], 128).unwrap();
+
+    for (format, bytes, selected) in [
+        (
+            QuantType::Q4_0,
+            {
+                let mut bytes = q4_row(0x99);
+                bytes.extend_from_slice(&q4_row(0x88));
+                bytes
+            },
+            "scalar.q4_0.matvec",
+        ),
+        (
+            QuantType::Q8_0,
+            {
+                let mut bytes = q8_row(1);
+                bytes.extend_from_slice(&q8_row(0));
+                bytes
+            },
+            "scalar.q8_0.matvec",
+        ),
+    ] {
+        let matrix = QuantizedMatrix::new(format, 2, 32, &bytes).unwrap();
+        let execution = plan
+            .execute_with_packed(
+                std::slice::from_ref(&input),
+                &[],
+                std::slice::from_ref(&matrix),
+                &KernelRegistry::new(),
+            )
+            .unwrap();
+        let output = execution.output(0).unwrap();
+        assert_eq!(output.metadata().shape().dimensions(), &[2]);
+        assert_eq!(output.as_slice(), &[32.0, 0.0]);
+        assert_eq!(execution.reports()[0].selected.id, selected);
+    }
+}
+
+#[test]
+fn plans_requiring_packed_weights_reject_plain_execution() {
+    let plan = plan(32, PackedWeightShape { rows: 2, cols: 32 });
+    let input =
+        OwnedTensor::from_vec(TensorShape::new(&[32]).unwrap(), vec![1f32; 32], 128).unwrap();
+    assert!(matches!(
+        plan.execute(std::slice::from_ref(&input), &KernelRegistry::new())
+            .unwrap_err(),
+        RuntimeError::PackedWeightCount {
+            expected: 1,
+            actual: 0
+        }
+    ));
+}
+
+#[test]
+fn borrowed_weight_shapes_are_checked_before_execution() {
+    let plan = plan(32, PackedWeightShape { rows: 2, cols: 32 });
+    let input =
+        OwnedTensor::from_vec(TensorShape::new(&[32]).unwrap(), vec![1f32; 32], 128).unwrap();
+    let bytes = q4_row(0x88);
+    let wrong = QuantizedMatrix::new(QuantType::Q4_0, 1, 32, &bytes).unwrap();
+    assert!(matches!(
+        plan.execute_with_packed(
+            std::slice::from_ref(&input),
+            &[],
+            std::slice::from_ref(&wrong),
+            &KernelRegistry::new(),
+        )
+        .unwrap_err(),
+        RuntimeError::PackedWeightShape { index: 0 }
+    ));
+}
+
+#[test]
+fn packed_shapes_are_validated_at_construction() {
+    assert!(matches!(
+        ExecutionPlan::new_with_packed_weights(
+            &[TensorShape::new(&[32]).unwrap()],
+            &[],
+            &[PackedWeightShape { rows: 2, cols: 16 }],
+            vec![],
+            vec![],
+            PlanLimits::default(),
+        ),
+        Err(RuntimeError::InvalidPackedWeight {
+            index: 0,
+            reason: "columns must be block-aligned"
+        })
+    ));
+
+    assert!(matches!(
+        ExecutionPlan::new_with_packed_weights(
+            &[TensorShape::new(&[16]).unwrap()],
+            &[],
+            &[PackedWeightShape { rows: 2, cols: 32 }],
+            vec![Node {
+                operator: Operator::QuantizedGemv { weight: 0 },
+                inputs: vec![TensorId(0)],
+            }],
+            vec![],
+            PlanLimits::default(),
+        ),
+        Err(RuntimeError::InvalidNode { node: 0, .. })
+    ));
+}
+
+#[test]
+fn packed_matmul_projects_each_token_row_independently() {
+    let plan = ExecutionPlan::new_with_packed_weights(
+        &[TensorShape::new(&[2, 32]).unwrap()],
+        &[],
+        &[PackedWeightShape { rows: 2, cols: 32 }],
+        vec![Node {
+            operator: Operator::QuantizedMatmul { weight: 0 },
+            inputs: vec![TensorId(0)],
+        }],
+        vec![TensorId(1)],
+        PlanLimits::default(),
+    )
+    .unwrap();
+    let mut values = vec![1f32; 32];
+    values.extend(std::iter::repeat_n(2f32, 32));
+    let input = OwnedTensor::from_vec(TensorShape::new(&[2, 32]).unwrap(), values, 256).unwrap();
+    let mut bytes = q4_row(0x99);
+    bytes.extend_from_slice(&q4_row(0x88));
+    let matrix = QuantizedMatrix::new(QuantType::Q4_0, 2, 32, &bytes).unwrap();
+    let execution = plan
+        .execute_with_packed(
+            std::slice::from_ref(&input),
+            &[],
+            std::slice::from_ref(&matrix),
+            &KernelRegistry::new(),
+        )
+        .unwrap();
+    let output = execution.output(0).unwrap();
+    assert_eq!(output.metadata().shape().dimensions(), &[2, 2]);
+    assert_eq!(output.as_slice(), &[32.0, 0.0, 64.0, 0.0]);
+    assert_eq!(execution.reports()[0].selected.id, "scalar.q4_0.matmul");
+}
