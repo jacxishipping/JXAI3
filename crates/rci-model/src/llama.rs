@@ -148,7 +148,8 @@ impl From<ModelError> for LlamaError {
 ///
 /// Absent fields use the conventional Llama defaults: full head width, base
 /// 10000 and unit position scale. Layout is not stored in GGUF here; the
-/// metadata-derived configuration uses split-half pairing.
+/// metadata-derived configuration uses consecutive-pair (interleaved) pairing,
+/// matching llama.cpp's `LLAMA_ROPE_TYPE_NORM` for GGUF Llama checkpoints.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LlamaRopeSpec {
     rotary_width: usize,
@@ -408,13 +409,15 @@ impl LlamaSpec {
     pub fn rope_spec(&self) -> LlamaRopeSpec {
         self.rope
     }
-    /// Metadata-derived RoPE configuration using split-half pairing.
+    /// Metadata-derived RoPE configuration using the GGUF Llama layout.
     ///
-    /// This is the conventional Llama channel layout. Use
-    /// [`Self::rope_config_with_layout`] when a checkpoint uses interleaved
-    /// pairing instead; GGUF does not carry a portable layout key.
+    /// `llama` GGUF files store Q/K with the permutation expected by
+    /// consecutive-pair (interleaved) rotation, matching llama.cpp's
+    /// `LLAMA_ROPE_TYPE_NORM`. Use [`Self::rope_config_with_layout`] for a
+    /// checkpoint that stores unpermuted split-half weights; GGUF does not carry
+    /// a portable layout key.
     pub fn rope_config(&self) -> Result<RopeConfig, LlamaError> {
-        self.rope_config_with_layout(RopeLayout::SplitHalf)
+        self.rope_config_with_layout(RopeLayout::Interleaved)
     }
     /// Metadata-derived RoPE configuration with an explicit channel layout.
     ///

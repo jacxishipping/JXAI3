@@ -991,10 +991,11 @@ frequency arrays beyond the inline limit remain unsupported.
 base 10000 and unit position scale. Linear scaling maps the factor to the
 position divisor; other scaling types and invalid widths/bases/factors fail
 explicitly. `rope_config()` validates that the derived settings fit the model
-context and uses split-half pairing; `rope_config_with_layout` selects
-interleaved pairing explicitly because GGUF has no portable layout key. Tests
-cover defaults, linear scaling, invalid rotary width, unsupported scaling type
-and explicit layout selection.
+context and uses consecutive-pair (interleaved) pairing to match llama.cpp's
+`LLAMA_ROPE_TYPE_NORM`; `rope_config_with_layout` selects split-half pairing
+explicitly because GGUF has no portable layout key. Tests cover defaults,
+linear scaling, invalid rotary width, unsupported scaling type and explicit
+layout selection.
 
 ## M2 — CI hardening: Miri, AddressSanitizer and fuzzing
 
@@ -1065,17 +1066,21 @@ This unblocks the real `ggml-org/models` `stories260K.gguf` checkpoint, whose
 `ffn_down` rows are 172 elements wide. An ignored integration test
 (`crates/rci-model/tests/checkpoint.rs`) loads the pinned SHA-256 checkpoint
 given by `RCI_CHECKPOINT` and checks three greedy 16-token continuations
-against pinned token IDs. Locally the FP32 checkpoint loaded through
-`load_packed` and produced stable, partly coherent text (for example
-`prompt=[1,403,407]` continues with `" a time, there was a little goth mist
-fear"`). This certifies one real checkpoint on the scalar execution path; it does
-not establish quality, llama.cpp parity, other model families or performance.
+against pinned token IDs. The pins match an independent llama.cpp b13005
+F32 CPU greedy reference exactly; for example `prompt=[1,403,407]` continues
+with `" a time, there was a little girl named Lily. She loved"`. Reaching that
+required changing the GGUF Llama default RoPE layout from split-half to
+consecutive-pair (interleaved), matching llama.cpp's `LLAMA_ROPE_TYPE_NORM`;
+`rope_config_with_layout` still exposes split-half for unpermuted tensors.
+This certifies one real checkpoint on the scalar execution path and exact
+greedy parity for the qualified prompts; it does not establish quality, other
+model families or performance.
 
 ## Next work
 
 Add in-graph dynamic batch resizing, multi-token graph variants and
 model-family normalization. Add automatic rotary-layout detection for
 checkpoint families where it is well-defined. Add a half-precision checkpoint
-fixture alongside the FP32 one. Compare greedy outputs against an independent
-llama.cpp reference for the qualified checkpoint. SIMD and performance qualification
+fixture alongside the FP32 one. Extend reference parity to quantized checkpoints
+and larger models. SIMD and performance qualification
 remain pending. Broader isolated pool scaling remains qualification work.

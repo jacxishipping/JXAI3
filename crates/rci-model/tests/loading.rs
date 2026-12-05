@@ -905,7 +905,7 @@ fn rope_metadata_defaults_and_linear_scaling_are_validated() {
     assert_eq!(rope.base(), 10_000.);
     assert_eq!(rope.position_scale(), 1.);
     assert_eq!(rope.context_length(), 128);
-    assert_eq!(rope.layout(), RopeLayout::SplitHalf);
+    assert_eq!(rope.layout(), RopeLayout::Interleaved);
 
     let mut info = info;
     info.metadata
@@ -927,7 +927,7 @@ fn rope_metadata_defaults_and_linear_scaling_are_validated() {
     assert_eq!(rope.rotary_width(), 8);
     assert_eq!(rope.base(), 500_000.);
     assert_eq!(rope.position_scale(), 2.);
-    assert_eq!(rope.layout(), RopeLayout::SplitHalf);
+    assert_eq!(rope.layout(), RopeLayout::Interleaved);
 
     info.metadata
         .insert("llama.rope.dimension_count".into(), MetadataValue::U32(15));
@@ -2150,16 +2150,14 @@ fn sentence_piece_tokenizer_drives_text_generation_without_byte_fixtures() {
 fn rope_layout_can_be_selected_explicitly() {
     let (info, _) = fixture(true, TensorType::F32);
     let spec = LlamaSpec::from_gguf(&info).unwrap();
-    let split = spec.rope_config().unwrap();
-    let interleaved = spec
-        .rope_config_with_layout(RopeLayout::Interleaved)
-        .unwrap();
+    let default = spec.rope_config().unwrap();
+    let split = spec.rope_config_with_layout(RopeLayout::SplitHalf).unwrap();
+    assert_eq!(default.layout(), RopeLayout::Interleaved);
     assert_eq!(split.layout(), RopeLayout::SplitHalf);
-    assert_eq!(interleaved.layout(), RopeLayout::Interleaved);
-    assert_eq!(split.rotary_width(), interleaved.rotary_width());
-    assert_eq!(split.base(), interleaved.base());
-    assert_eq!(split.position_scale(), interleaved.position_scale());
-    assert_eq!(split.context_length(), interleaved.context_length());
+    assert_eq!(default.rotary_width(), split.rotary_width());
+    assert_eq!(default.base(), split.base());
+    assert_eq!(default.position_scale(), split.position_scale());
+    assert_eq!(default.context_length(), split.context_length());
 }
 
 #[test]

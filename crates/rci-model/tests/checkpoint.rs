@@ -3,6 +3,9 @@
 //! These tests are ignored by default because they need a checkpoint outside the
 //! repository. Set `RCI_CHECKPOINT` to an FP32 `stories260K.gguf` file and run
 //! `cargo test -p rci-model --test checkpoint -- --ignored --nocapture`.
+//!
+//! The pinned tokens were produced with llama.cpp build b13005 (Linux x64,
+//! CPU-only, F32 KV cache, greedy temperature zero) and match exactly.
 
 use std::io::BufReader;
 
@@ -63,19 +66,19 @@ fn stories260k_f32_generates_deterministic_tokens() {
         (
             &[1],
             &[
-                403, 407, 261, 378, 432, 383, 286, 261, 376, 298, 309, 415, 284, 293, 413, 272,
+                403, 407, 261, 378, 432, 383, 286, 261, 376, 298, 315, 421, 395, 317, 426, 338,
             ],
         ),
         (
             &[1, 403, 407],
             &[
-                261, 378, 432, 383, 286, 261, 376, 298, 309, 415, 284, 293, 413, 272, 411, 295,
+                261, 378, 432, 383, 286, 261, 376, 298, 315, 421, 395, 317, 426, 338, 401, 396,
             ],
         ),
         (
             &[1, 261, 376, 298],
             &[
-                315, 421, 423, 416, 261, 416, 412, 360, 419, 426, 410, 435, 412, 372, 426, 410,
+                315, 421, 395, 317, 263, 377, 267, 265, 282, 295, 433, 335, 311, 357, 426, 338,
             ],
         ),
     ];

@@ -143,9 +143,10 @@ required layout under a byte budget.
 The first two nodes are `QuantizedEmbedding` and `Flatten`; each block reuses
 the 20-node layer graph; the final two nodes apply `output_norm` and a packed
 GEMV to logits. `LlamaSpec::rope_config()` provides the common metadata-derived
-`RopeConfig` using split-half pairing; `rope_config_with_layout` selects
-interleaved pairing explicitly for checkpoints that need it. GGUF carries no
-portable layout key, so layout is not auto-detected. Execution uses `execute_with_cache` and requires one cache
+`RopeConfig` using consecutive-pair (interleaved) pairing, matching llama.cpp's
+`LLAMA_ROPE_TYPE_NORM` for GGUF Llama tensors; `rope_config_with_layout` selects
+split-half pairing for unpermuted checkpoints. GGUF carries no portable layout
+key, so layout is not auto-detected. Execution uses `execute_with_cache` and requires one cache
 implementing `KvCacheAccess` whose layer count equals the model block count;
 `PagedKvCache` is accepted and materializes visible rows for attention. `cache_config()` returns the
 matching context, KV-head, head-width and layer configuration. All blocks share
