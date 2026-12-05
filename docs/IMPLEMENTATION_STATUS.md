@@ -1093,9 +1093,14 @@ only on the stable BOS-only case because its longer prompt contains a near-tie
 that accumulation order can flip. A further FP32 test uses a 24-token prompt
 through the single-execution `greedy_generate_batched` path and matches the same
 reference, so batched prefill and incremental prefill agree with llama.cpp on
-real weights. This extends parity from one 260K checkpoint to a larger model,
-several packed formats and a longer batched prompt; it still does not establish
-other model families, long contexts or performance.
+real weights. An end-to-end `generate_text` test on the FP32 file uses the
+metadata-derived SentencePiece tokenizer with an added BOS, then asserts both
+the generated token IDs and the decoded text for `"Once upon a time"`; both
+match llama.cpp b13005 exactly, exercising encode, generation and decode across
+the real checkpoint boundary. This extends parity from one 260K checkpoint to a
+larger model, several packed formats, a longer batched prompt and a text-level
+round trip; it still does not establish other model families, long contexts or
+performance.
 
 ## Next work
 

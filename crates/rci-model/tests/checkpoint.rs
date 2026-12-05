@@ -12,8 +12,11 @@ use std::io::BufReader;
 
 use rci_gguf::{GgufInfo, MetadataValue, ParseLimits};
 use rci_kernels::registry::KernelRegistry;
-use rci_model::{GreedyOptions, LlamaSpec, greedy_generate, greedy_generate_batched};
+use rci_model::{
+    GreedyOptions, LlamaSpec, TextOptions, generate_text, greedy_generate, greedy_generate_batched,
+};
 use rci_runtime::{KvCache, PlanLimits};
+use rci_tokenizer::{DecodeOptions, EncodeOptions};
 
 const BUDGET: u64 = 512 * 1024 * 1024;
 
@@ -259,4 +262,61 @@ fn stories15m_f32_batched_matches_reference() {
         9796,
     ];
     run_batched_case(&path, 6, 288, &STORIES15M_LONG_PROMPT, &expected);
+}
+
+#[test]
+#[ignore = "requires RCI_CHECKPOINT_15M or /tmp/stories15M.gguf"]
+fn stories15m_f32_text_matches_reference() {
+    let path = checkpoint_path("RCI_CHECKPOINT_15M", "/tmp/stories15M.gguf");
+    let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("cannot read {path}: {e}"));
+    let mut reader = BufReader::new(std::io::Cursor::new(&bytes));
+    let info = GgufInfo::read(&mut reader, &ParseLimits::default()).unwrap();
+    let spec = LlamaSpec::from_gguf(&info).unwrap();
+    let weights = spec.load_packed(&info, &bytes, BUDGET).unwrap();
+    let model = spec
+        .model_plan(
+            spec.rope_config().unwrap(),
+            1. / (spec.metadata().head_dimension() as f32).sqrt(),
+            PlanLimits::default(),
+        )
+        .unwrap();
+    let registry = KernelRegistry::new();
+    let tokenizer = spec.sentence_piece_tokenizer().unwrap();
+    let mut cache = KvCache::new(model.cache_config().unwrap(), BUDGET).unwrap();
+    let generated = generate_text(
+        &model,
+        &weights,
+        &mut cache,
+        &registry,
+        &tokenizer,
+        "Once upon a time",
+        TextOptions {
+            encode: EncodeOptions {
+                add_bos: true,
+                ..EncodeOptions::default()
+            },
+            decode: DecodeOptions::default(),
+            generation: GreedyOptions {
+                max_steps: 16,
+                stop: None,
+                stop_sequences: &[],
+                max_bytes: BUDGET,
+            },
+            sampling: None,
+            penalties: Default::default(),
+            stop_strings: &[],
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        generated.tokens,
+        [
+            29892, 727, 471, 263, 2217, 7826, 4257, 365, 2354, 29889, 2296, 18012, 304, 1708, 5377,
+            297,
+        ]
+    );
+    assert_eq!(
+        generated.text,
+        ", there was a little girl named Lily. She loved to play outside in"
+    );
 }
