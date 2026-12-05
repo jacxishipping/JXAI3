@@ -1,7 +1,10 @@
 //! Explicit GGUF quantization block formats and scalar decoders.
 //!
 //! This crate owns the byte-level contracts for the block formats used by GGUF
-//! files. Every supported format uses 32-element blocks. Q4_0 stores an IEEE
+//! files. The packed formats use 32-element blocks; an additional unquantized
+//! [`QuantType::F32`] format stores one little-endian `f32` per element so that
+//! tensors whose row width is not block-aligned can still travel through the
+//! same packed-matrix path. Q4_0 stores an IEEE
 //! binary16 scale then 16 packed bytes (low nibbles are elements 0..16, high
 //! nibbles are elements 16..32, offset by -8). Q4_1 adds a binary16 minimum and
 //! scales raw nibbles without an offset. Q5_0/Q5_1 add four high-bit bytes to
@@ -25,6 +28,8 @@ pub const Q8_0_BLOCK_BYTES: usize = 2 + QK;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QuantType {
+    /// Unquantized little-endian FP32, one element per four-byte block.
+    F32,
     Q4_0,
     Q4_1,
     Q5_0,
@@ -33,11 +38,17 @@ pub enum QuantType {
 }
 
 impl QuantType {
+    /// Elements per encoded block. This is one for [`QuantType::F32`] and
+    /// [`QK`] for every quantized format.
     pub const fn block_elements(self) -> usize {
-        QK
+        match self {
+            Self::F32 => 1,
+            Self::Q4_0 | Self::Q4_1 | Self::Q5_0 | Self::Q5_1 | Self::Q8_0 => QK,
+        }
     }
     pub const fn block_bytes(self) -> usize {
         match self {
+            Self::F32 => 4,
             Self::Q4_0 => Q4_0_BLOCK_BYTES,
             Self::Q4_1 => Q4_1_BLOCK_BYTES,
             Self::Q5_0 => Q5_0_BLOCK_BYTES,
@@ -134,13 +145,14 @@ fn f16_at(bytes: &[u8], offset: usize) -> f32 {
 
 /// Number of encoded bytes for `cols` values of `format`.
 pub fn row_bytes(format: QuantType, cols: usize) -> Result<usize, QuantError> {
-    if cols % QK != 0 {
+    let block_elements = format.block_elements();
+    if cols % block_elements != 0 {
         return Err(QuantError::UnalignedColumns {
             cols,
-            block_elements: QK,
+            block_elements,
         });
     }
-    (cols / QK)
+    (cols / block_elements)
         .checked_mul(format.block_bytes())
         .ok_or(QuantError::ArithmeticOverflow)
 }
@@ -264,7 +276,12 @@ fn decode_block(format: QuantType, block: &[u8]) -> Result<[f32; QK], QuantError
         QuantType::Q5_0 => decode_q5_0_block(block),
         QuantType::Q5_1 => decode_q5_1_block(block),
         QuantType::Q8_0 => decode_q8_0_block(block),
+        QuantType::F32 => unreachable!("F32 has one element per block and is decoded separately"),
     }
+}
+
+fn f32_at(bytes: &[u8]) -> f32 {
+    f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
 }
 
 /// Decode a packed row into `out`. The row must describe exactly `out.len()`
@@ -272,7 +289,7 @@ fn decode_block(format: QuantType, block: &[u8]) -> Result<[f32; QK], QuantError
 pub fn dequantize(format: QuantType, row: &[u8], out: &mut [f32]) -> Result<(), QuantError> {
     let blocks = block_count(format, row.len())?;
     let elements = blocks
-        .checked_mul(QK)
+        .checked_mul(format.block_elements())
         .ok_or(QuantError::ArithmeticOverflow)?;
     if out.len() != elements {
         return Err(QuantError::LengthMismatch {
@@ -280,9 +297,17 @@ pub fn dequantize(format: QuantType, row: &[u8], out: &mut [f32]) -> Result<(), 
             actual: out.len(),
         });
     }
+    if format == QuantType::F32 {
+        for (value, chunk) in out.iter_mut().zip(row.chunks_exact(4)) {
+            *value = f32_at(chunk);
+        }
+        return Ok(());
+    }
+    let block_elements = format.block_elements();
     for (index, chunk) in row.chunks_exact(format.block_bytes()).enumerate() {
         let decoded = decode_block(format, chunk)?;
-        out[index * QK..(index + 1) * QK].copy_from_slice(&decoded);
+        let start = index * block_elements;
+        out[start..start + block_elements].copy_from_slice(&decoded);
     }
     Ok(())
 }
@@ -292,7 +317,7 @@ pub fn dequantize(format: QuantType, row: &[u8], out: &mut [f32]) -> Result<(), 
 pub fn dot(format: QuantType, row: &[u8], x: &[f32]) -> Result<f32, QuantError> {
     let blocks = block_count(format, row.len())?;
     let elements = blocks
-        .checked_mul(QK)
+        .checked_mul(format.block_elements())
         .ok_or(QuantError::ArithmeticOverflow)?;
     if x.len() != elements {
         return Err(QuantError::LengthMismatch {
@@ -301,9 +326,17 @@ pub fn dot(format: QuantType, row: &[u8], x: &[f32]) -> Result<f32, QuantError> 
         });
     }
     let mut sum = 0f64;
+    if format == QuantType::F32 {
+        for (chunk, &input) in row.chunks_exact(4).zip(x) {
+            sum += f64::from(f32_at(chunk)) * f64::from(input);
+        }
+        return Ok(sum as f32);
+    }
+    let block_elements = format.block_elements();
     for (index, chunk) in row.chunks_exact(format.block_bytes()).enumerate() {
         let decoded = decode_block(format, chunk)?;
-        for (value, &input) in decoded.iter().zip(&x[index * QK..(index + 1) * QK]) {
+        let start = index * block_elements;
+        for (value, &input) in decoded.iter().zip(&x[start..start + block_elements]) {
             sum += f64::from(*value) * f64::from(input);
         }
     }
@@ -404,8 +437,32 @@ pub fn matmul(
         out.fill(0.);
         return Ok(());
     }
-    let block_bytes = format.block_bytes();
     let mut sums = vec![0f64; tokens];
+    if format == QuantType::F32 {
+        for row in 0..rows {
+            sums.fill(0.);
+            let start = row
+                .checked_mul(row_bytes)
+                .ok_or(QuantError::ArithmeticOverflow)?;
+            let packed = &matrix[start..start + row_bytes];
+            for (column, chunk) in packed.chunks_exact(4).enumerate() {
+                let value = f64::from(f32_at(chunk));
+                for (token, sum) in sums.iter_mut().enumerate() {
+                    let index = token
+                        .checked_mul(cols)
+                        .and_then(|base| base.checked_add(column))
+                        .ok_or(QuantError::ArithmeticOverflow)?;
+                    *sum += value * f64::from(x[index]);
+                }
+            }
+            for (token, &sum) in sums.iter().enumerate() {
+                out[token * rows + row] = sum as f32;
+            }
+        }
+        return Ok(());
+    }
+    let block_bytes = format.block_bytes();
+    let block_elements = format.block_elements();
     for row in 0..rows {
         sums.fill(0.);
         let start = row
@@ -415,7 +472,7 @@ pub fn matmul(
         for (block, chunk) in packed.chunks_exact(block_bytes).enumerate() {
             let decoded = decode_block(format, chunk)?;
             let column = block
-                .checked_mul(QK)
+                .checked_mul(block_elements)
                 .ok_or(QuantError::ArithmeticOverflow)?;
             for (element, &value) in decoded.iter().enumerate() {
                 let input_column = column
@@ -439,6 +496,9 @@ pub fn matmul(
 }
 
 /// Convenience wrappers for every supported format.
+pub fn dot_f32(row: &[u8], x: &[f32]) -> Result<f32, QuantError> {
+    dot(QuantType::F32, row, x)
+}
 pub fn dot_q4_0(row: &[u8], x: &[f32]) -> Result<f32, QuantError> {
     dot(QuantType::Q4_0, row, x)
 }
@@ -453,6 +513,15 @@ pub fn dot_q5_1(row: &[u8], x: &[f32]) -> Result<f32, QuantError> {
 }
 pub fn dot_q8_0(row: &[u8], x: &[f32]) -> Result<f32, QuantError> {
     dot(QuantType::Q8_0, row, x)
+}
+pub fn matvec_f32(
+    matrix: &[u8],
+    rows: usize,
+    cols: usize,
+    x: &[f32],
+    out: &mut [f32],
+) -> Result<(), QuantError> {
+    matvec(QuantType::F32, matrix, rows, cols, x, out)
 }
 pub fn matvec_q4_0(
     matrix: &[u8],
@@ -500,6 +569,16 @@ pub fn matvec_q8_0(
     matvec(QuantType::Q8_0, matrix, rows, cols, x, out)
 }
 
+pub fn matmul_f32(
+    matrix: &[u8],
+    rows: usize,
+    cols: usize,
+    x: &[f32],
+    tokens: usize,
+    out: &mut [f32],
+) -> Result<(), QuantError> {
+    matmul(QuantType::F32, matrix, rows, cols, x, tokens, out)
+}
 pub fn matmul_q4_0(
     matrix: &[u8],
     rows: usize,

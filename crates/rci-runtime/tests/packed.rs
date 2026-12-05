@@ -110,22 +110,7 @@ fn borrowed_weight_shapes_are_checked_before_execution() {
 }
 
 #[test]
-fn packed_shapes_are_validated_at_construction() {
-    assert!(matches!(
-        ExecutionPlan::new_with_packed_weights(
-            &[TensorShape::new(&[32]).unwrap()],
-            &[],
-            &[PackedWeightShape { rows: 2, cols: 16 }],
-            vec![],
-            vec![],
-            PlanLimits::default(),
-        ),
-        Err(RuntimeError::InvalidPackedWeight {
-            index: 0,
-            reason: "columns must be block-aligned"
-        })
-    ));
-
+fn packed_nodes_are_validated_at_construction() {
     assert!(matches!(
         ExecutionPlan::new_with_packed_weights(
             &[TensorShape::new(&[16]).unwrap()],
@@ -140,6 +125,31 @@ fn packed_shapes_are_validated_at_construction() {
         ),
         Err(RuntimeError::InvalidNode { node: 0, .. })
     ));
+}
+
+#[test]
+fn packed_f32_gemv_accepts_unaligned_columns() {
+    let plan = plan(3, PackedWeightShape { rows: 2, cols: 3 });
+    let mut bytes = Vec::new();
+    for value in [1f32, 2., 3., -1., 0.5, 4.] {
+        bytes.extend_from_slice(&value.to_le_bytes());
+    }
+    let matrix = QuantizedMatrix::new(QuantType::F32, 2, 3, &bytes).unwrap();
+    let input =
+        OwnedTensor::from_vec(TensorShape::new(&[3]).unwrap(), vec![2f32, -1., 0.5], 32).unwrap();
+    let execution = plan
+        .execute_with_packed(
+            std::slice::from_ref(&input),
+            &[],
+            std::slice::from_ref(&matrix),
+            &KernelRegistry::new(),
+        )
+        .unwrap();
+    assert_eq!(execution.output(0).unwrap().as_slice(), &[1.5, -0.5]);
+    assert_eq!(
+        execution.reports()[0].selected.id,
+        "scalar.f32.packed_matvec"
+    );
 }
 
 #[test]

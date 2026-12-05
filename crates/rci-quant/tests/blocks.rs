@@ -428,3 +428,66 @@ fn new_formats_dequantize_and_dot_through_the_generic_paths() {
         assert_eq!(row_bytes(format, QK).unwrap(), bytes.len());
     }
 }
+
+#[test]
+fn f32_format_handles_unaligned_rows_and_matches_scalar_products() {
+    let values = [1.5f32, -2.0, 0.25, 3.0, -4.5, 2.0, 0.5];
+    let mut bytes = Vec::new();
+    for value in values {
+        bytes.extend_from_slice(&value.to_le_bytes());
+    }
+
+    assert_eq!(
+        row_bytes(QuantType::F32, values.len()).unwrap(),
+        4 * values.len()
+    );
+    let mut decoded = [0f32; 7];
+    dequantize(QuantType::F32, &bytes, &mut decoded).unwrap();
+    assert_eq!(decoded, values);
+
+    let x = [2f32, 1., -1., 0.5, 3., -2., 1.];
+    let expected: f64 = values
+        .iter()
+        .zip(x)
+        .map(|(weight, input)| f64::from(*weight) * f64::from(input))
+        .sum();
+    assert_eq!(dot(QuantType::F32, &bytes, &x).unwrap(), expected as f32);
+
+    let mut out = [7f32; 1];
+    matvec(QuantType::F32, &bytes, 1, 7, &x, &mut out).unwrap();
+    assert_eq!(out, [expected as f32]);
+
+    assert_eq!(quantized_f32_matrix(&bytes, 1, 7).unwrap().cols(), 7);
+}
+
+#[test]
+fn f32_matmul_accumulates_each_token_with_the_same_order_as_dot() {
+    let rows = 2;
+    let cols = 3;
+    let values = [1f32, 2., 3., -1., 0.5, 4.];
+    let mut bytes = Vec::new();
+    for value in values {
+        bytes.extend_from_slice(&value.to_le_bytes());
+    }
+    let x = [1f32, 2., -1., 3., 0.5, 2.];
+    let mut out = [0f32; 4];
+    matmul(QuantType::F32, &bytes, rows, cols, &x, 2, &mut out).unwrap();
+
+    for token in 0..2 {
+        for row in 0..rows {
+            let mut sum = 0f64;
+            for column in 0..cols {
+                sum += f64::from(values[row * cols + column]) * f64::from(x[token * cols + column]);
+            }
+            assert_eq!(out[token * rows + row], sum as f32);
+        }
+    }
+}
+
+fn quantized_f32_matrix(
+    bytes: &[u8],
+    rows: usize,
+    cols: usize,
+) -> Result<rci_quant::QuantizedMatrix<'_>, QuantError> {
+    rci_quant::QuantizedMatrix::new(QuantType::F32, rows, cols, bytes)
+}

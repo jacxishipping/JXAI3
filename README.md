@@ -50,8 +50,9 @@ cargo test --workspace --locked
 The toolchain is pinned in `rust-toolchain.toml`. See
 [CONTRIBUTING.md](CONTRIBUTING.md) for all checks and the unsafe-code policy, and
 [implementation status](docs/IMPLEMENTATION_STATUS.md) for completed scope and
-next steps. No checkpoint-qualified inference or executable architecture-registry
-entry is implemented.
+next steps. One FP32 `stories260K` checkpoint is qualified by an ignored test;
+general checkpoint support and executable architecture-registry entries are not
+implemented.
 
 Inspect this machine as JSON:
 
@@ -78,15 +79,17 @@ cargo run -p rci-gguf --example inspect-model --locked -- /path/to/model.gguf
 
 See [GGUF inspection](docs/GGUF_INSPECTION.md) for limits and supported tensor
 types. Q4_0, Q4_1, Q5_0, Q5_1 and Q8_0 directories are recognized and sized;
-execution covers all five formats; other quantized types are not
-implemented.
+execution covers all five formats. FP32 tensors can also travel through the
+packed path as an unquantized fallback when their row width is not block
+aligned. Other quantized types are not implemented.
 
 `rci-memory` provides file storage, aligned scratch bytes, arenas and advisory
 memory admission; see [memory foundations](docs/MEMORY_FOUNDATIONS.md) for
 mapping safety requirements and current limits.
 
-The built-in kernel registry dispatches thirty-seven scalar operations, including
-format-specific quantized dot and matvec, with eligibility diagnostics. Inspect its compiled kernels
+The built-in kernel registry dispatches forty-one scalar operations, including
+format-specific packed dot, matvec, matmul and embedding, with eligibility
+diagnostics. Inspect its compiled kernels
 and an executed dot product:
 
 ```sh
@@ -160,8 +163,10 @@ cargo run -p rci-model --example decode-tensor --locked
 
 `LlamaSpec::load_weights` then decodes a whole validated map into owning FP32
 weights under an aggregate byte budget, including tied/untied output handling.
-`LlamaSpec::load_packed` instead borrows validated quantized projection matrices
-without FP32 expansion and decodes only normalization vectors.
+`LlamaSpec::load_packed` instead borrows validated packed projection matrices
+without FP32 expansion and decodes only normalization vectors. Packed tensors
+may be Q4_0/Q4_1/Q5_0/Q5_1/Q8_0 or unquantized FP32 for rows whose width is not
+block aligned.
 See [weight decoding](docs/WEIGHT_DECODING.md) for accepted types, validation
 order and the FP32-expansion limit.
 
@@ -258,8 +263,9 @@ tokenizers are available, including explicit GPT-2/Llama-3 byte-level chunk
 boundaries. In-graph dynamic resizing and model-family tokenizer normalization
 remain pending.
 
-`rci-quant` decodes GGUF Q4_0/Q4_1/Q5_0/Q5_1/Q8_0 blocks and provides scalar dot, matvec and fused multi-token
-matmul references:
+`rci-quant` decodes GGUF Q4_0/Q4_1/Q5_0/Q5_1/Q8_0 blocks, plus an unquantized
+F32 fallback, and provides scalar dot, matvec and fused multi-token matmul
+references:
 
 ```sh
 cargo run -p rci-quant --example dequantize --locked

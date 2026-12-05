@@ -1,17 +1,22 @@
 # Quantization blocks
 
 `rci-quant` implements the byte-level contracts for the Q4_0, Q4_1, Q5_0, Q5_1
-and Q8_0 block
-formats used by GGUF. It provides scalar decode, dot-product and matvec
-references, and the kernel registry exposes format-specific dispatch entries.
-It does not construct a graph or execute a quantized checkpoint.
+and Q8_0 block formats used by GGUF, plus an unquantized F32 fallback. It
+provides scalar decode, dot-product and matvec references, and the kernel
+registry exposes format-specific dispatch entries.
+
+The F32 fallback exists so real FP32 checkpoints can travel through the packed
+matrix path even when a row width is not a multiple of 32 (for example the
+172-wide `ffn_down` tensor in `stories260K`). It stores one little-endian `f32`
+per element and therefore uses a one-element block.
 
 ## Block layouts
 
-Both formats use `QK = 32` elements per block.
+The quantized formats use `QK = 32` elements per block.
 
 | Format | Bytes per block | Layout |
 |---|---|---|
+| F32 | 4 | little-endian IEEE 754 binary32, one element per block |
 | Q4_0 | 18 | little-endian binary16 `d`, then 16 packed bytes |
 | Q4_1 | 20 | binary16 `d`, binary16 `m`, then 16 packed bytes |
 | Q5_0 | 22 | binary16 `d`, four high-bit bytes, then 16 packed bytes |
@@ -32,12 +37,13 @@ without an external dependency.
 - `decode_q4_0_block` / `decode_q8_0_block` validate exact block length and
   return `[f32; 32]`.
 - `dequantize(format, row, out)` requires the row to be an exact number of
-  blocks and `out.len()` to equal the decoded element count.
+  blocks and `out.len()` to equal the decoded element count. F32 rows accept
+  any column count because their block size is one.
 - `dot(format, row, x)` requires one input per decoded element. Products are
   accumulated in f64 and rounded once to f32, independent of block order.
-- `matvec(format, matrix, rows, cols, x, out)` requires block-aligned columns,
-  exact matrix/input/output lengths, and validates the whole shape before
-  writing any output.
+- `matvec(format, matrix, rows, cols, x, out)` requires quantized columns to be
+  block-aligned (F32 columns are unrestricted), exact matrix/input/output
+  lengths, and validates the whole shape before writing any output.
 - `matmul(format, matrix, rows, cols, x, tokens, out)` consumes contiguous
   `[tokens, cols]` input and writes `[tokens, rows]`. Each packed block is
   decoded once per row and accumulated across all tokens, with the same
@@ -69,16 +75,16 @@ reinterpreted as scalar storage. Dot takes one packed row and a contiguous FP32
 vector. Matvec takes `rows` packed rows of `cols` values, plus contiguous FP32
 input/output vectors.
 
-Selection exposes eight candidates: `scalar.q4_0.dot`, `scalar.q8_0.dot`,
-`scalar.q4_0.matvec`, `scalar.q8_0.matvec`, `scalar.q4_0.matmul`,
-`scalar.q8_0.matmul`, `scalar.q4_0.embedding` and `scalar.q8_0.embedding`.
-Their descriptor dtype records the
-packed format while accumulation remains F32. A request's format rejects the
-other format's candidate with `Rejection::DType`. Quantized candidates require
-contiguous vector operands and a 32-element reduction multiple. Shape, row
-length, matrix length and block alignment are validated before selection or
-output writes. Embedding also rejects any out-of-vocabulary ID before writing.
-Dispatch is scalar; no SIMD or fused path is claimed.
+Selection exposes one dot, matvec, matmul and embedding candidate for each of
+F32, Q4_0, Q4_1, Q5_0, Q5_1 and Q8_0; the F32 candidates are named
+`scalar.f32.packed_dot` and so on. Their descriptor dtype records the stored
+format while accumulation remains F32. A request's format rejects the other
+formats' candidates with `Rejection::DType`. Quantized candidates require
+contiguous vector operands and a 32-element reduction multiple; the F32
+fallback uses a reduction multiple of one. Shape, row length, matrix length and
+block alignment are validated before selection or output writes. Embedding also
+rejects any out-of-vocabulary ID before writing. Dispatch is scalar; no SIMD or
+fused path is claimed.
 
 ## Tensor metadata integration
 

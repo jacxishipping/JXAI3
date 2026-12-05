@@ -286,12 +286,13 @@ impl ExecutionPlan {
         limits: PlanLimits,
     ) -> Result<Self, RuntimeError> {
         for (index, weight) in weights.iter().enumerate() {
-            if weight.cols % rci_quant::QK != 0 {
-                return Err(RuntimeError::InvalidPackedWeight {
+            weight
+                .rows
+                .checked_mul(weight.cols)
+                .ok_or(RuntimeError::InvalidPackedWeight {
                     index,
-                    reason: "columns must be block-aligned",
-                });
-            }
+                    reason: "shape arithmetic overflows",
+                })?;
         }
         let count = inputs
             .len()

@@ -38,9 +38,11 @@ caller passes the matching `QuantizedMatrix` views to
 `ExecutionPlan::execute_with_packed`. The execution borrows them for that call;
 decoded FP32 projections are never materialized.
 
-Both `D` and `F` must be multiples of the 32-element quantized block width,
-because each packed row is block encoded. Construction rejects a misaligned
-column count with `RuntimeError::InvalidPackedWeight`.
+For every quantized format both `D` and `F` must be multiples of the 32-element
+block width, because each packed row is block encoded. The unquantized F32
+fallback uses a one-element block, so its row width is unrestricted and tensors
+such as a 172-wide `ffn_down` can execute without padding. Alignment is
+validated when the `QuantizedMatrix` is constructed and again by the kernel.
 
 ## Input contract
 
@@ -233,8 +235,9 @@ evict blocks.
   frequency multipliers. Layout remains explicit via `rope_config_with_layout`;
   automatic per-checkpoint layout detection is not supported. Attention scale
   remains explicit.
-- Packed quantized projections only for model execution; FP32 owning weights
-  are a separate loading result.
+- Packed projections for model execution, either quantized or an unquantized
+  F32 fallback for non-block-aligned rows; FP32 owning weights are a separate
+  loading result.
 - Greedy argmax plus seeded temperature, top-k and top-p sampling with
   repetition, frequency and presence penalties. Text generation uses a
   caller-supplied tokenizer, supports greedy or sampled decoding and text-level
@@ -243,5 +246,7 @@ evict blocks.
   the GPT-2 byte-level tokenizer can apply explicit GPT-2/Llama-3 chunk
   boundaries. No architecture-registry entry is embedded.
 - Scalar reference kernels only; fused block-decode matmul exists, but there is
-  no SIMD or separately dequantized GEMM or performance claim. Actual checkpoint provenance and inference qualification remain
-  separate work.
+  no SIMD or separately dequantized GEMM or performance claim. One FP32
+  `stories260K` checkpoint is qualified by an ignored integration test; broader
+  checkpoint provenance, llama.cpp parity and inference quality remain separate
+  work.

@@ -409,16 +409,21 @@ fn packed_tied_output_reuses_the_token_matrix() {
 }
 
 #[test]
-fn packed_loader_requires_quantized_matrices() {
+fn packed_loader_accepts_f32_matrices_as_an_unaligned_fallback() {
     let (info, storage) = fixture_types(false, TensorType::F32, TensorType::F32);
     let spec = LlamaSpec::from_gguf(&info).unwrap();
-    assert!(matches!(
-        spec.load_packed(&info, &storage, BUDGET).unwrap_err(),
-        WeightError::UnsupportedPackedType {
-            tensor_type: TensorType::F32,
-            ..
-        }
-    ));
+    let weights = spec.load_packed(&info, &storage, BUDGET).unwrap();
+    assert_eq!(weights.token_embedding().format(), QuantType::F32);
+    assert_eq!(
+        (
+            weights.token_embedding().rows(),
+            weights.token_embedding().cols()
+        ),
+        (64, 32)
+    );
+    let layer = weights.layer(0).unwrap();
+    assert_eq!(layer.ffn_down().format(), QuantType::F32);
+    assert_eq!((layer.ffn_down().rows(), layer.ffn_down().cols()), (32, 32));
 }
 
 #[test]

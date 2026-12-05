@@ -206,6 +206,7 @@ impl Request<'_, '_> {
             | Self::QuantizedMatvec { format, .. }
             | Self::QuantizedMatmul { format, .. }
             | Self::QuantizedEmbedding { format, .. } => Some(match format {
+                crate::QuantType::F32 => Precision::F32,
                 crate::QuantType::Q4_0 => Precision::Q4_0,
                 crate::QuantType::Q4_1 => Precision::Q4_1,
                 crate::QuantType::Q5_0 => Precision::Q5_0,
@@ -702,6 +703,26 @@ impl KernelRegistry {
             })
             .collect();
         for (operation, dtype, id) in [
+            (
+                Operation::QuantizedDot,
+                Precision::F32,
+                "scalar.f32.packed_dot",
+            ),
+            (
+                Operation::QuantizedMatvec,
+                Precision::F32,
+                "scalar.f32.packed_matvec",
+            ),
+            (
+                Operation::QuantizedMatmul,
+                Precision::F32,
+                "scalar.f32.packed_matmul",
+            ),
+            (
+                Operation::QuantizedEmbedding,
+                Precision::F32,
+                "scalar.f32.packed_embedding",
+            ),
             (Operation::QuantizedDot, Precision::Q4_0, "scalar.q4_0.dot"),
             (Operation::QuantizedDot, Precision::Q8_0, "scalar.q8_0.dot"),
             (
@@ -794,7 +815,11 @@ impl KernelRegistry {
                     required_features: &[],
                     layouts: LayoutSupport::Contiguous,
                     alignment: 1,
-                    reduction_multiple: rci_quant::QK,
+                    reduction_multiple: if dtype == Precision::F32 {
+                        1
+                    } else {
+                        rci_quant::QK
+                    },
                     accepts_empty: true,
                     workspace_bytes: 0,
                     threading: Threading::SingleThreaded,

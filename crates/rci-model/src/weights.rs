@@ -172,8 +172,10 @@ pub fn decode_tensor(
     OwnedTensor::from_vec(shape, data, max_bytes).map_err(WeightError::from)
 }
 
-/// Borrow one validated quantized rank-two tensor as a `QuantizedMatrix`.
-/// No decoded allocation or copy occurs; the returned view borrows `storage`.
+/// Borrow one validated packed rank-two tensor as a `QuantizedMatrix`.
+/// FP32 tensors are accepted as an unquantized fallback for rows whose width is
+/// not block-aligned; every other supported type is quantized. No decoded
+/// allocation or copy occurs; the returned view borrows `storage`.
 pub fn packed_matrix<'a>(
     info: &GgufInfo,
     storage: &'a [u8],
@@ -185,6 +187,7 @@ pub fn packed_matrix<'a>(
         .find(|tensor| tensor.name == name)
         .ok_or_else(|| WeightError::MissingTensor(name.into()))?;
     let format = match tensor.tensor_type {
+        TensorType::F32 => QuantType::F32,
         TensorType::Q4_0 => QuantType::Q4_0,
         TensorType::Q4_1 => QuantType::Q4_1,
         TensorType::Q5_0 => QuantType::Q5_0,
