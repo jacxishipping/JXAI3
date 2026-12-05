@@ -12,7 +12,7 @@ use std::io::BufReader;
 
 use rci_gguf::{GgufInfo, MetadataValue, ParseLimits};
 use rci_kernels::registry::KernelRegistry;
-use rci_model::{GreedyOptions, LlamaSpec, greedy_generate};
+use rci_model::{GreedyOptions, LlamaSpec, greedy_generate, greedy_generate_batched};
 use rci_runtime::{KvCache, PlanLimits};
 
 const BUDGET: u64 = 512 * 1024 * 1024;
@@ -184,4 +184,64 @@ fn stories15m_bf16_matches_reference() {
     // pinned here. The same file's F16/Q8_0/Q4_0 variants pin both cases.
     let path = checkpoint_path("RCI_CHECKPOINT_15M_BF16", "/tmp/stories15M-bf16.gguf");
     run_cases(&path, 6, 288, &STORIES15M_CASES[..1]);
+}
+
+fn run_batched_case(
+    path: &str,
+    block_count: usize,
+    embedding: usize,
+    prompt: &[u32],
+    expected: &[u32],
+) {
+    let bytes = std::fs::read(path).unwrap_or_else(|e| panic!("cannot read {path}: {e}"));
+    let mut reader = BufReader::new(std::io::Cursor::new(&bytes));
+    let info = GgufInfo::read(&mut reader, &ParseLimits::default()).unwrap();
+    let spec = LlamaSpec::from_gguf(&info).unwrap();
+    assert_eq!(spec.metadata().dimensions().block_count, block_count);
+    assert_eq!(spec.metadata().dimensions().embedding_length, embedding);
+    let weights = spec.load_packed(&info, &bytes, BUDGET).unwrap();
+    let rope = spec.rope_config().unwrap();
+    let scale = 1. / (spec.metadata().head_dimension() as f32).sqrt();
+    let batch = spec
+        .batch_plan(rope, scale, prompt.len(), PlanLimits::default())
+        .unwrap();
+    let registry = KernelRegistry::new();
+    let mut cache = KvCache::new(batch.cache_config().unwrap(), BUDGET).unwrap();
+    let generated = greedy_generate_batched(
+        &batch,
+        &weights,
+        &mut cache,
+        &registry,
+        prompt,
+        GreedyOptions {
+            max_steps: 16,
+            stop: None,
+            stop_sequences: &[],
+            max_bytes: BUDGET,
+        },
+    )
+    .unwrap();
+    let texts = token_texts(&info);
+    println!(
+        "prompt={prompt:?} generated={generated:?} text={:?}",
+        render(&generated, &texts)
+    );
+    assert_eq!(generated, expected);
+    assert_eq!(cache.position(), prompt.len() + 16);
+}
+
+const STORIES15M_LONG_PROMPT: [u32; 24] = [
+    1, 9038, 2501, 263, 931, 29892, 727, 471, 263, 2217, 7826, 4257, 365, 2354, 29889, 2296, 18012,
+    304, 1708, 411, 902, 304, 952, 29889,
+];
+
+#[test]
+#[ignore = "requires RCI_CHECKPOINT_15M or /tmp/stories15M.gguf"]
+fn stories15m_f32_batched_matches_reference() {
+    let path = checkpoint_path("RCI_CHECKPOINT_15M", "/tmp/stories15M.gguf");
+    let expected = [
+        3118, 2462, 29892, 1183, 1476, 263, 4802, 3800, 297, 902, 5716, 29889, 2296, 471, 1407,
+        9796,
+    ];
+    run_batched_case(&path, 6, 288, &STORIES15M_LONG_PROMPT, &expected);
 }

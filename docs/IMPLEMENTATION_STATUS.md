@@ -1089,9 +1089,12 @@ including two greedy 16-token cases where the sequence is stable. The F16,
 Q8_0 and Q4_0 files match the llama.cpp b13005 reference token sequences exactly
 and exercise the real half-precision and quantized packed paths; BF16 is pinned
 only on the stable BOS-only case because its longer prompt contains a near-tie
-that accumulation order can flip. This extends parity from one 260K checkpoint
-to a larger model and several packed formats; it still does not establish other
-model families, long contexts or performance.
+that accumulation order can flip. A further FP32 test uses a 24-token prompt
+through the single-execution `greedy_generate_batched` path and matches the same
+reference, so batched prefill and incremental prefill agree with llama.cpp on
+real weights. This extends parity from one 260K checkpoint to a larger model,
+several packed formats and a longer batched prompt; it still does not establish
+other model families, long contexts or performance.
 
 ## Next work
 
