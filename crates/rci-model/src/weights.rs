@@ -3,7 +3,7 @@
 //! This is a bounded decoder, not a full checkpoint loader: callers supply the
 //! already-parsed directory and a byte snapshot of the file. GGUF keeps
 //! dimensions fastest-first, so the returned shape reverses them into row-major
-//! order. F32/F16/BF16 are converted element-by-element; Q4_0/Q8_0 rows are
+//! order. F32/F16/BF16 are converted element-by-element; quantized rows are
 //! decoded through `rci-quant`. No training, graph building or execution state
 //! is produced.
 
@@ -158,6 +158,9 @@ pub fn decode_tensor(
         TensorType::F16 => decode_f16(bytes),
         TensorType::BF16 => decode_bf16(bytes),
         TensorType::Q4_0 => decode_quant(bytes, length, QuantType::Q4_0, name)?,
+        TensorType::Q4_1 => decode_quant(bytes, length, QuantType::Q4_1, name)?,
+        TensorType::Q5_0 => decode_quant(bytes, length, QuantType::Q5_0, name)?,
+        TensorType::Q5_1 => decode_quant(bytes, length, QuantType::Q5_1, name)?,
         TensorType::Q8_0 => decode_quant(bytes, length, QuantType::Q8_0, name)?,
         other => {
             return Err(WeightError::UnsupportedType {
@@ -169,7 +172,7 @@ pub fn decode_tensor(
     OwnedTensor::from_vec(shape, data, max_bytes).map_err(WeightError::from)
 }
 
-/// Borrow one validated Q4_0/Q8_0 rank-two tensor as a `QuantizedMatrix`.
+/// Borrow one validated quantized rank-two tensor as a `QuantizedMatrix`.
 /// No decoded allocation or copy occurs; the returned view borrows `storage`.
 pub fn packed_matrix<'a>(
     info: &GgufInfo,
@@ -183,6 +186,9 @@ pub fn packed_matrix<'a>(
         .ok_or_else(|| WeightError::MissingTensor(name.into()))?;
     let format = match tensor.tensor_type {
         TensorType::Q4_0 => QuantType::Q4_0,
+        TensorType::Q4_1 => QuantType::Q4_1,
+        TensorType::Q5_0 => QuantType::Q5_0,
+        TensorType::Q5_1 => QuantType::Q5_1,
         TensorType::Q8_0 => QuantType::Q8_0,
         other => {
             return Err(WeightError::UnsupportedPackedType {
@@ -227,7 +233,11 @@ fn expected_bytes(tensor: &TensorInfo, elements: u64) -> Result<u64, WeightError
     let per_element = match tensor.tensor_type {
         TensorType::F32 => 4,
         TensorType::F16 | TensorType::BF16 => 2,
-        TensorType::Q4_0 | TensorType::Q8_0 => {
+        TensorType::Q4_0
+        | TensorType::Q4_1
+        | TensorType::Q5_0
+        | TensorType::Q5_1
+        | TensorType::Q8_0 => {
             let (block_elements, block_bytes) = tensor
                 .tensor_type
                 .block_layout()

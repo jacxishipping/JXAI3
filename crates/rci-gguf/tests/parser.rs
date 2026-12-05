@@ -173,12 +173,30 @@ fn unsupported_versions_magic_and_types_fail_explicitly() {
         );
     }
     assert!(parse(b"FUGG\x03\0\0\0").is_err());
-    for type_id in [3, 6, 7, 31, u32::MAX] {
+    for type_id in [4, 5, 9, 31, u32::MAX] {
         let mut out = header(3, 1, 0);
         tensor(&mut out, "quant", &[32], type_id, 0);
         assert!(
             matches!(parse(&out), Err(GgufError::UnsupportedTensorType { type_id: id, .. }) if id == type_id)
         );
+    }
+}
+
+#[test]
+fn q4_1_q5_0_q5_1_tensor_ids_parse_with_block_layouts() {
+    for (id, tensor_type, block_bytes) in [
+        (3, TensorType::Q4_1, 20),
+        (6, TensorType::Q5_0, 22),
+        (7, TensorType::Q5_1, 24),
+    ] {
+        let mut out = header(3, 1, 0);
+        tensor(&mut out, "quant", &[32], id, 0);
+        pad(&mut out, 32);
+        out.resize(out.len() + 32, 0);
+        let info = parse(&out).unwrap();
+        assert_eq!(info.tensors[0].tensor_type, tensor_type);
+        assert_eq!(info.tensors[0].byte_len, block_bytes);
+        assert_eq!(tensor_type.block_layout(), Some((32, block_bytes)));
     }
 }
 

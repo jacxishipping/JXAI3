@@ -8,9 +8,10 @@
 use crate::{LlamaBatchPlan, LlamaLayerError, LlamaModelPlan, LlamaSpec, PackedLlamaWeights};
 use rci_kernels::registry::KernelRegistry;
 use rci_quant::QuantizedMatrix;
-use rci_runtime::{KvCache, PlanLimits, RopeConfig, RuntimeError, TokenInput};
+use rci_runtime::{KvCacheAccess, PlanLimits, RopeConfig, RuntimeError, TokenInput};
 use rci_tensor::OwnedTensor;
 use std::collections::BTreeMap;
+use std::num::NonZeroUsize;
 
 /// Failure while preparing or executing decode steps.
 #[derive(Debug)]
@@ -21,6 +22,7 @@ pub enum GenerationError {
     EmptyPrompt,
     BatchLength { expected: usize, actual: usize },
     InvalidSampling(&'static str),
+    InvalidSchedule(&'static str),
 }
 impl std::fmt::Display for GenerationError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -36,6 +38,7 @@ impl std::fmt::Display for GenerationError {
                 )
             }
             Self::InvalidSampling(reason) => write!(f, "invalid sampling options: {reason}"),
+            Self::InvalidSchedule(reason) => write!(f, "invalid sequence schedule: {reason}"),
         }
     }
 }
@@ -58,7 +61,8 @@ impl From<RuntimeError> for GenerationError {
 /// `stop` checks one token ID. `stop_sequences` checks suffixes of the generated
 /// sequence only; empty sequences are ignored. The final stopping token or
 /// sequence is included in the returned tokens and is not executed as a new
-/// input.
+/// input. With `max_steps == 0`, a prompt is still prefilled but no token is
+/// selected, so the sampler's RNG and history advance only by the prompt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GreedyOptions<'a> {
     pub max_steps: usize,
@@ -90,7 +94,7 @@ fn is_stop(generated: &[u32], options: GreedyOptions<'_>) -> bool {
 pub fn greedy_generate_batched(
     model: &LlamaBatchPlan,
     weights: &PackedLlamaWeights<'_>,
-    cache: &mut KvCache,
+    cache: &mut dyn KvCacheAccess,
     registry: &KernelRegistry,
     prompt: &[u32],
     options: GreedyOptions<'_>,
@@ -113,7 +117,7 @@ pub fn greedy_generate_batched(
 pub fn sample_generate_batched(
     model: &LlamaBatchPlan,
     weights: &PackedLlamaWeights<'_>,
-    cache: &mut KvCache,
+    cache: &mut dyn KvCacheAccess,
     registry: &KernelRegistry,
     prompt: &[u32],
     options: GreedyOptions<'_>,
@@ -367,7 +371,7 @@ pub struct LlamaDecoder<'a, 'w> {
     model: &'a LlamaModelPlan,
     inputs: Vec<OwnedTensor<f32>>,
     packed: Vec<QuantizedMatrix<'w>>,
-    cache: &'a mut KvCache,
+    cache: &'a mut dyn KvCacheAccess,
     registry: &'a KernelRegistry,
     max_bytes: u64,
 }
@@ -377,7 +381,7 @@ impl<'a, 'w> LlamaDecoder<'a, 'w> {
     pub fn new(
         model: &'a LlamaModelPlan,
         weights: &PackedLlamaWeights<'w>,
-        cache: &'a mut KvCache,
+        cache: &'a mut dyn KvCacheAccess,
         registry: &'a KernelRegistry,
         max_bytes: u64,
     ) -> Result<Self, GenerationError> {
@@ -420,6 +424,63 @@ impl<'a, 'w> LlamaDecoder<'a, 'w> {
             last = Some(self.step(token)?);
         }
         Ok(last)
+    }
+    /// Continue from `first_token` at the current cache position and select up
+    /// to `options.max_steps` tokens greedily.
+    ///
+    /// The first token is executed at the current position; its logits select
+    /// the first returned token. Stop handling matches [`greedy_decode`].
+    pub fn greedy_decode(
+        &mut self,
+        first_token: u32,
+        options: GreedyOptions<'_>,
+    ) -> Result<Vec<u32>, GenerationError> {
+        self.decode(first_token, options, &mut |logits| {
+            argmax(logits).ok_or(GenerationError::NoFiniteLogit)
+        })
+    }
+    /// Prefill a nonempty prompt, then select greedy tokens from its final
+    /// logits without executing the final prompt token twice.
+    pub fn greedy_generate(
+        &mut self,
+        prompt: &[u32],
+        options: GreedyOptions<'_>,
+    ) -> Result<Vec<u32>, GenerationError> {
+        self.generate(prompt, options, &mut |logits| {
+            argmax(logits).ok_or(GenerationError::NoFiniteLogit)
+        })
+    }
+    /// Sample from `first_token` at the current cache position.
+    ///
+    /// `first_token` is recorded in the sampler history before decoding, then
+    /// every selected token is recorded.
+    pub fn sample_decode(
+        &mut self,
+        first_token: u32,
+        options: GreedyOptions<'_>,
+        sampler: &mut Sampler,
+    ) -> Result<Vec<u32>, GenerationError> {
+        sampler.observe(first_token);
+        self.decode(first_token, options, &mut |logits| {
+            let token = sampler.sample(logits)?;
+            sampler.observe(token);
+            Ok(token)
+        })
+    }
+    /// Prefill a nonempty prompt, record it in the sampler history, then sample
+    /// tokens from the final prompt logits.
+    pub fn sample_generate(
+        &mut self,
+        prompt: &[u32],
+        options: GreedyOptions<'_>,
+        sampler: &mut Sampler,
+    ) -> Result<Vec<u32>, GenerationError> {
+        sampler.observe_all(prompt);
+        self.generate(prompt, options, &mut |logits| {
+            let token = sampler.sample(logits)?;
+            sampler.observe(token);
+            Ok(token)
+        })
     }
     fn decode<F>(
         &mut self,
@@ -467,6 +528,9 @@ impl<'a, 'w> LlamaDecoder<'a, 'w> {
     where
         F: FnMut(&[f32]) -> Result<u32, GenerationError>,
     {
+        if options.max_steps == 0 {
+            return Ok(Vec::new());
+        }
         let mut next = select(logits)?;
         let mut generated = Vec::with_capacity(options.max_steps.min(1024));
         for step in 0..options.max_steps {
@@ -492,7 +556,7 @@ impl<'a, 'w> LlamaDecoder<'a, 'w> {
 pub fn prefill(
     model: &LlamaModelPlan,
     weights: &PackedLlamaWeights<'_>,
-    cache: &mut KvCache,
+    cache: &mut dyn KvCacheAccess,
     registry: &KernelRegistry,
     tokens: &[u32],
     max_bytes: u64,
@@ -546,6 +610,153 @@ impl From<GenerationError> for BatchPrefillError {
     }
 }
 
+/// Bounded cache of fixed-size batch plans keyed by token count.
+///
+/// Building a [`LlamaBatchPlan`] validates and allocates the whole batch graph.
+/// Reusing a plan for prompts of the same length avoids that work. Entries are
+/// kept in least-recently-used order and the oldest is dropped when
+/// `max_entries` is reached. The cache owns a cloned [`LlamaSpec`], so it must
+/// not be used with weights from a different model specification.
+#[derive(Debug)]
+pub struct LlamaBatchPlanCache {
+    spec: LlamaSpec,
+    rope: RopeConfig,
+    attention_scale: f32,
+    limits: PlanLimits,
+    max_entries: NonZeroUsize,
+    plans: Vec<(usize, LlamaBatchPlan)>,
+}
+impl LlamaBatchPlanCache {
+    /// Create an empty cache. Plans are built lazily for the requested token
+    /// counts; `max_entries` bounds how many are retained.
+    pub fn new(
+        spec: LlamaSpec,
+        rope: RopeConfig,
+        attention_scale: f32,
+        limits: PlanLimits,
+        max_entries: NonZeroUsize,
+    ) -> Self {
+        Self {
+            spec,
+            rope,
+            attention_scale,
+            limits,
+            max_entries,
+            plans: Vec::new(),
+        }
+    }
+    /// Token counts currently retained, most recently used first.
+    pub fn cached_lengths(&self) -> impl Iterator<Item = usize> + '_ {
+        self.plans.iter().map(|(tokens, _)| *tokens)
+    }
+    pub fn len(&self) -> usize {
+        self.plans.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.plans.is_empty()
+    }
+    /// Return a plan for `tokens` rows, building it on a cache miss.
+    ///
+    /// A hit moves the plan to the front of the retention order. A miss builds
+    /// and validates the plan before evicting the least-recently-used entry, so
+    /// a failed build leaves the existing cache unchanged.
+    pub fn plan(&mut self, tokens: usize) -> Result<&LlamaBatchPlan, LlamaLayerError> {
+        if let Some(index) = self.plans.iter().position(|(count, _)| *count == tokens) {
+            if index != 0 {
+                let entry = self.plans.remove(index);
+                self.plans.insert(0, entry);
+            }
+            return Ok(&self.plans[0].1);
+        }
+        let plan = self
+            .spec
+            .batch_plan(self.rope, self.attention_scale, tokens, self.limits)?;
+        if self.plans.len() == self.max_entries.get() {
+            self.plans.pop();
+        }
+        self.plans.insert(0, (tokens, plan));
+        Ok(&self.plans[0].1)
+    }
+    /// Run a batched prefill using a cached plan for `tokens.len()`.
+    ///
+    /// Empty prompts return `None` without building a plan or touching the
+    /// cache. Failure semantics match [`LlamaSpec::prefill_batch_for`].
+    pub fn prefill(
+        &mut self,
+        weights: &PackedLlamaWeights<'_>,
+        cache: &mut dyn KvCacheAccess,
+        registry: &KernelRegistry,
+        tokens: &[u32],
+        max_bytes: u64,
+    ) -> Result<Option<Vec<f32>>, BatchPrefillError> {
+        if tokens.is_empty() {
+            return Ok(None);
+        }
+        let plan = self.plan(tokens.len())?;
+        prefill_batch(plan, weights, cache, registry, tokens, max_bytes).map_err(Into::into)
+    }
+    /// Prefill `prompt` with the cached plan, then decode greedily.
+    ///
+    /// The final prompt row selects the first generated token. Empty prompts
+    /// are rejected before a plan is built or the cache changes.
+    pub fn greedy_generate(
+        &mut self,
+        weights: &PackedLlamaWeights<'_>,
+        cache: &mut dyn KvCacheAccess,
+        registry: &KernelRegistry,
+        prompt: &[u32],
+        options: GreedyOptions<'_>,
+    ) -> Result<Vec<u32>, BatchPrefillError> {
+        self.generate_with(weights, cache, registry, prompt, options, &mut |logits| {
+            argmax(logits).ok_or(GenerationError::NoFiniteLogit)
+        })
+    }
+    /// Prefill `prompt` with the cached plan, record it in the sampler history,
+    /// then sample tokens from the final prompt row.
+    pub fn sample_generate(
+        &mut self,
+        weights: &PackedLlamaWeights<'_>,
+        cache: &mut dyn KvCacheAccess,
+        registry: &KernelRegistry,
+        prompt: &[u32],
+        options: GreedyOptions<'_>,
+        sampler: &mut Sampler,
+    ) -> Result<Vec<u32>, BatchPrefillError> {
+        sampler.observe_all(prompt);
+        self.generate_with(weights, cache, registry, prompt, options, &mut |logits| {
+            let token = sampler.sample(logits)?;
+            sampler.observe(token);
+            Ok(token)
+        })
+    }
+    fn generate_with<F>(
+        &mut self,
+        weights: &PackedLlamaWeights<'_>,
+        cache: &mut dyn KvCacheAccess,
+        registry: &KernelRegistry,
+        prompt: &[u32],
+        options: GreedyOptions<'_>,
+        select: &mut F,
+    ) -> Result<Vec<u32>, BatchPrefillError>
+    where
+        F: FnMut(&[f32]) -> Result<u32, GenerationError>,
+    {
+        if prompt.is_empty() {
+            return Err(GenerationError::EmptyPrompt.into());
+        }
+        let plan = self.plan(prompt.len())?;
+        let rows = prefill_batch(plan, weights, cache, registry, prompt, options.max_bytes)?
+            .ok_or(GenerationError::EmptyPrompt)?;
+        let width = rows.len() / prompt.len();
+        let logits = &rows[(prompt.len() - 1) * width..];
+        let mut decoder =
+            LlamaDecoder::new(plan.decoder(), weights, cache, registry, options.max_bytes)?;
+        decoder
+            .generate_from_logits(logits, options, select)
+            .map_err(Into::into)
+    }
+}
+
 impl LlamaSpec {
     /// Run a batched prefill for a prompt of any nonempty length.
     ///
@@ -555,7 +766,7 @@ impl LlamaSpec {
     pub fn prefill_batch_for(
         &self,
         weights: &PackedLlamaWeights<'_>,
-        cache: &mut KvCache,
+        cache: &mut dyn KvCacheAccess,
         registry: &KernelRegistry,
         tokens: &[u32],
         options: BatchPrefillOptions,
@@ -583,7 +794,7 @@ impl LlamaSpec {
 pub fn prefill_batch(
     model: &LlamaBatchPlan,
     weights: &PackedLlamaWeights<'_>,
-    cache: &mut KvCache,
+    cache: &mut dyn KvCacheAccess,
     registry: &KernelRegistry,
     tokens: &[u32],
     max_bytes: u64,
@@ -616,15 +827,13 @@ pub fn prefill_batch(
 pub fn greedy_decode(
     model: &LlamaModelPlan,
     weights: &PackedLlamaWeights<'_>,
-    cache: &mut KvCache,
+    cache: &mut dyn KvCacheAccess,
     registry: &KernelRegistry,
     first_token: u32,
     options: GreedyOptions<'_>,
 ) -> Result<Vec<u32>, GenerationError> {
-    let mut decoder = LlamaDecoder::new(model, weights, cache, registry, options.max_bytes)?;
-    decoder.decode(first_token, options, &mut |logits| {
-        argmax(logits).ok_or(GenerationError::NoFiniteLogit)
-    })
+    LlamaDecoder::new(model, weights, cache, registry, options.max_bytes)?
+        .greedy_decode(first_token, options)
 }
 
 /// Prefill a nonempty prompt incrementally, then decode greedily.
@@ -636,15 +845,13 @@ pub fn greedy_decode(
 pub fn greedy_generate(
     model: &LlamaModelPlan,
     weights: &PackedLlamaWeights<'_>,
-    cache: &mut KvCache,
+    cache: &mut dyn KvCacheAccess,
     registry: &KernelRegistry,
     prompt: &[u32],
     options: GreedyOptions<'_>,
 ) -> Result<Vec<u32>, GenerationError> {
-    let mut decoder = LlamaDecoder::new(model, weights, cache, registry, options.max_bytes)?;
-    decoder.generate(prompt, options, &mut |logits| {
-        argmax(logits).ok_or(GenerationError::NoFiniteLogit)
-    })
+    LlamaDecoder::new(model, weights, cache, registry, options.max_bytes)?
+        .greedy_generate(prompt, options)
 }
 
 /// Decode up to `options.max_steps` tokens by sampling.
@@ -654,19 +861,17 @@ pub fn greedy_generate(
 pub fn sample_decode(
     model: &LlamaModelPlan,
     weights: &PackedLlamaWeights<'_>,
-    cache: &mut KvCache,
+    cache: &mut dyn KvCacheAccess,
     registry: &KernelRegistry,
     first_token: u32,
     options: GreedyOptions<'_>,
     sampler: &mut Sampler,
 ) -> Result<Vec<u32>, GenerationError> {
-    let mut decoder = LlamaDecoder::new(model, weights, cache, registry, options.max_bytes)?;
-    sampler.observe(first_token);
-    decoder.decode(first_token, options, &mut |logits| {
-        let token = sampler.sample(logits)?;
-        sampler.observe(token);
-        Ok(token)
-    })
+    LlamaDecoder::new(model, weights, cache, registry, options.max_bytes)?.sample_decode(
+        first_token,
+        options,
+        sampler,
+    )
 }
 
 /// Prefill a nonempty prompt incrementally, then sample tokens.
@@ -676,17 +881,12 @@ pub fn sample_decode(
 pub fn sample_generate(
     model: &LlamaModelPlan,
     weights: &PackedLlamaWeights<'_>,
-    cache: &mut KvCache,
+    cache: &mut dyn KvCacheAccess,
     registry: &KernelRegistry,
     prompt: &[u32],
     options: GreedyOptions<'_>,
     sampler: &mut Sampler,
 ) -> Result<Vec<u32>, GenerationError> {
-    let mut decoder = LlamaDecoder::new(model, weights, cache, registry, options.max_bytes)?;
-    sampler.observe_all(prompt);
-    decoder.generate(prompt, options, &mut |logits| {
-        let token = sampler.sample(logits)?;
-        sampler.observe(token);
-        Ok(token)
-    })
+    LlamaDecoder::new(model, weights, cache, registry, options.max_bytes)?
+        .sample_generate(prompt, options, sampler)
 }

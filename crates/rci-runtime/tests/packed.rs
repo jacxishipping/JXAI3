@@ -1,7 +1,8 @@
 use rci_kernels::registry::KernelRegistry;
 use rci_quant::{QuantType, QuantizedMatrix};
 use rci_runtime::{
-    ExecutionPlan, Node, Operator, PackedWeightShape, PlanLimits, RuntimeError, TensorId,
+    ExecutionPlan, Node, Operator, PackedWeightShape, PlanLimits, RuntimeError, SessionState,
+    TensorId,
 };
 use rci_tensor::{OwnedTensor, TensorShape};
 
@@ -173,4 +174,48 @@ fn packed_matmul_projects_each_token_row_independently() {
     assert_eq!(output.metadata().shape().dimensions(), &[2, 2]);
     assert_eq!(output.as_slice(), &[32.0, 0.0, 64.0, 0.0]);
     assert_eq!(execution.reports()[0].selected.id, "scalar.q4_0.matmul");
+}
+
+#[test]
+fn packed_session_reuses_borrowed_weights_and_clears_runs() {
+    let plan = plan(32, PackedWeightShape { rows: 2, cols: 32 });
+    let mut bytes = q4_row(0x99);
+    bytes.extend_from_slice(&q4_row(0x88));
+    let matrix = QuantizedMatrix::new(QuantType::Q4_0, 2, 32, &bytes).unwrap();
+    let registry = KernelRegistry::new();
+
+    let mut session = plan.create_packed_session(&registry, vec![matrix]).unwrap();
+    assert_eq!(session.state(), SessionState::Idle);
+    assert_eq!(session.packed_weights().len(), 1);
+    assert_eq!(session.output_count(), 0);
+
+    let first =
+        OwnedTensor::from_vec(TensorShape::new(&[32]).unwrap(), vec![1f32; 32], 128).unwrap();
+    session.run(vec![first]).unwrap();
+    assert_eq!(session.state(), SessionState::Completed);
+    assert_eq!(session.output(0).unwrap().as_slice(), &[32., 0.]);
+    assert_eq!(session.reports()[0].selected.id, "scalar.q4_0.matvec");
+    assert_eq!(session.retained_payload_bytes(), 136);
+
+    let second =
+        OwnedTensor::from_vec(TensorShape::new(&[32]).unwrap(), vec![2f32; 32], 128).unwrap();
+    session.run(vec![second]).unwrap();
+    assert_eq!(session.output(0).unwrap().as_slice(), &[64., 0.]);
+
+    session.reset();
+    assert_eq!(session.state(), SessionState::Idle);
+    assert_eq!(session.output_count(), 0);
+    assert_eq!(session.retained_payload_bytes(), 0);
+    assert_eq!(session.packed_weights().len(), 1);
+}
+
+#[test]
+fn packed_session_rejects_incompatible_weights_at_construction() {
+    let plan = plan(32, PackedWeightShape { rows: 2, cols: 32 });
+    let bytes = q4_row(0x88);
+    let wrong = QuantizedMatrix::new(QuantType::Q4_0, 1, 32, &bytes).unwrap();
+    assert!(matches!(
+        plan.create_packed_session(&KernelRegistry::new(), vec![wrong]),
+        Err(RuntimeError::PackedWeightShape { index: 0 })
+    ));
 }

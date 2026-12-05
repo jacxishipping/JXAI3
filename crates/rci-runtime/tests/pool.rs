@@ -1,7 +1,8 @@
 use rci_kernels::registry::{KernelRegistry, Threading};
+use rci_quant::{OwnedQuantizedMatrix, QuantType};
 use rci_runtime::{
-    ExecutionPlan, Node, Operator, PlanLimits, PoolConfig, PoolError, RuntimeError, TensorId,
-    WorkerPool,
+    ExecutionPlan, Node, Operator, PackedWeightShape, PlanLimits, PoolConfig, PoolError,
+    RuntimeError, TensorId, WorkerPool,
 };
 use rci_tensor::{OwnedTensor, TensorShape};
 use std::sync::Arc;
@@ -263,5 +264,99 @@ fn zero_budget_supports_empty_requests_only() {
         .wait()
         .unwrap();
     assert_eq!(result.retained_payload_bytes(), 0);
+    assert_eq!(pool.reserved_payload_bytes(), 0);
+}
+
+fn packed_plan() -> Arc<ExecutionPlan> {
+    Arc::new(
+        ExecutionPlan::new_with_packed_weights(
+            &[TensorShape::new(&[32]).unwrap()],
+            &[],
+            &[PackedWeightShape { rows: 2, cols: 32 }],
+            vec![Node {
+                operator: Operator::QuantizedGemv { weight: 0 },
+                inputs: vec![TensorId(0)],
+            }],
+            vec![TensorId(1)],
+            PlanLimits {
+                max_payload_bytes: 1024,
+                ..PlanLimits::default()
+            },
+        )
+        .unwrap(),
+    )
+}
+
+fn packed_bytes(first: u8, second: u8) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    for value in [first, second] {
+        bytes.extend_from_slice(&0x3C00u16.to_le_bytes());
+        bytes.extend_from_slice(&[value; 16]);
+    }
+    bytes
+}
+
+#[test]
+fn packed_requests_reuse_owned_weights_and_match_direct_execution() {
+    let plan = packed_plan();
+    let registry = Arc::new(KernelRegistry::new());
+    let pool = WorkerPool::new(PoolConfig {
+        workers: 2,
+        queue_capacity: 8,
+        max_payload_bytes: 512 * 1024 * 1024,
+    })
+    .unwrap();
+    let mut handles = Vec::new();
+    for i in 1..=4 {
+        let packed = vec![
+            OwnedQuantizedMatrix::new(QuantType::Q4_0, 2, 32, packed_bytes(0x99, 0x88)).unwrap(),
+        ];
+        let input = vec![
+            OwnedTensor::from_vec(TensorShape::new(&[32]).unwrap(), vec![i as f32; 32], 256)
+                .unwrap(),
+        ];
+        handles.push((
+            i,
+            pool.try_submit_packed(Arc::clone(&plan), Arc::clone(&registry), input, packed)
+                .unwrap(),
+        ));
+    }
+    for (i, handle) in handles {
+        let result = handle.wait().unwrap();
+        assert_eq!(
+            result.output(0).unwrap().as_slice(),
+            &[32.0 * i as f32, 0.0]
+        );
+        assert_eq!(result.reports()[0].selected.id, "scalar.q4_0.matvec");
+    }
+}
+
+#[test]
+fn packed_requests_reject_shape_mismatches_before_admission() {
+    let plan = packed_plan();
+    let registry = Arc::new(KernelRegistry::new());
+    let pool = WorkerPool::new(PoolConfig {
+        workers: 1,
+        queue_capacity: 4,
+        max_payload_bytes: 512 * 1024 * 1024,
+    })
+    .unwrap();
+    let input =
+        vec![OwnedTensor::from_vec(TensorShape::new(&[32]).unwrap(), vec![1f32; 32], 256).unwrap()];
+    let wrong = vec![
+        OwnedQuantizedMatrix::new(
+            QuantType::Q4_0,
+            1,
+            32,
+            packed_bytes(0x88, 0x88)[..18].to_vec(),
+        )
+        .unwrap(),
+    ];
+    assert!(matches!(
+        pool.try_submit_packed(plan, registry, input, wrong),
+        Err(PoolError::Execution(RuntimeError::PackedWeightShape {
+            index: 0
+        }))
+    ));
     assert_eq!(pool.reserved_payload_bytes(), 0);
 }

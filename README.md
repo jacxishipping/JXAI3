@@ -77,15 +77,16 @@ cargo run -p rci-gguf --example inspect-model --locked -- /path/to/model.gguf
 ```
 
 See [GGUF inspection](docs/GGUF_INSPECTION.md) for limits and supported tensor
-types. Q4_0 and Q8_0 directories are recognized and sized; execution is not
+types. Q4_0, Q4_1, Q5_0, Q5_1 and Q8_0 directories are recognized and sized;
+execution covers all five formats; other quantized types are not
 implemented.
 
 `rci-memory` provides file storage, aligned scratch bytes, arenas and advisory
 memory admission; see [memory foundations](docs/MEMORY_FOUNDATIONS.md) for
 mapping safety requirements and current limits.
 
-The built-in kernel registry dispatches twenty-five scalar operations, including
-format-specific Q4_0/Q8_0 dot and matvec, with eligibility diagnostics. Inspect its compiled kernels
+The built-in kernel registry dispatches thirty-seven scalar operations, including
+format-specific quantized dot and matvec, with eligibility diagnostics. Inspect its compiled kernels
 and an executed dot product:
 
 ```sh
@@ -148,7 +149,8 @@ cargo run -p rci-model --example token-boundary --locked
 
 See [model/token interfaces](docs/MODEL_TOKEN_INTERFACES.md). `LlamaSpec` now
 validates a complete Llama-family GGUF tensor map, dimensions, storage types and
-tied/untied output for F32/F16/BF16/Q4_0/Q8_0. It does not decode weights. A
+tied/untied output for F32/F16/BF16 and all supported quantized types. It does
+not decode weights. A
 separate bounded decoder turns one validated tensor range into row-major FP32
 storage:
 
@@ -158,7 +160,7 @@ cargo run -p rci-model --example decode-tensor --locked
 
 `LlamaSpec::load_weights` then decodes a whole validated map into owning FP32
 weights under an aggregate byte budget, including tied/untied output handling.
-`LlamaSpec::load_packed` instead borrows validated Q4_0/Q8_0 projection matrices
+`LlamaSpec::load_packed` instead borrows validated quantized projection matrices
 without FP32 expansion and decodes only normalization vectors.
 See [weight decoding](docs/WEIGHT_DECODING.md) for accepted types, validation
 order and the FP32-expansion limit.
@@ -173,25 +175,32 @@ one shared per-layer KV cache and ends at vocabulary logits; `prefill`,
 processing and single-token argmax decode; `sample_decode`/`sample_generate`
 add seeded temperature, top-k, top-p and history-based penalties. The public
 `LlamaDecoder` owns the reusable normalization buffers and packed-matrix
-handles for one cache, exposing `prefill`, `step` and `position`; the text
-adapter keeps one decoder across a stop-string loop instead of rebuilding it.
+handles for one cache, exposing `prefill`, `step`, `position` and the
+`greedy_decode`/`greedy_generate`/`sample_decode`/`sample_generate` methods; the
+text adapter keeps one decoder across a stop-string loop instead of rebuilding
+it.
 `generate_text` adapts any caller-supplied tokenizer whose vocabulary size
 matches the plan. `LlamaSpec::tokenizer_metadata()` exposes the GGUF token
 strings, scores, token types and merges, and `LlamaSpec::sentence_piece_tokenizer()`
 builds a reference SentencePiece-style BPE tokenizer with score-ranked merges,
 dummy-prefix whitespace handling and `<0xXX>` byte fallback.
-`Gpt2BpeTokenizer` provides GPT-2-style byte-level BPE with rank-ordered merges.
-Neither applies normalization or model-family pre-tokenization. RoPE
+`Gpt2BpeTokenizer` provides GPT-2-style byte-level BPE with rank-ordered merges
+and optional GPT-2 or Llama-3 chunk boundaries. Neither tokenizer applies
+Unicode normalization; SentencePiece still omits model-family normalization.
+RoPE
 parameters are derived from optional `llama.rope.*` metadata through
 `LlamaSpec::rope_config()`, with `rope_config_with_layout` for interleaved
-pairing; the attention scale remains explicit. See
+pairing. Linear, YaRN and fixed dynamic-NTK scaling and explicit frequency
+multipliers are supported; the attention scale remains explicit. See
 [Llama planning](docs/LLAMA_PLANNING.md) for input contracts, packed order and
 current scope. `LlamaSpec::batch_plan` and `prefill_batch` process a fixed-size
 prompt in one graph execution; `prefill_batch_for` builds a plan for any
-nonempty prompt length per call, and `greedy_generate_batched` /
-`sample_generate_batched` continue from its final prompt row. The architecture registry still has no
+nonempty prompt length per call, `LlamaBatchPlanCache` reuses plans by token
+count in bounded LRU order, provides cached greedy/sampled generation, and
+`greedy_generate_batched` / `sample_generate_batched` continue from a batch
+plan's final prompt row. The architecture registry still has no
 executable entries; in-graph dynamic resizing and model-family tokenizer
-normalization/pre-tokenization remain pending.
+normalization remain pending.
 
 Execution plans also accept separate bounded u32 token inputs for embedding,
 SiLU/SwiGLU and masked softmax nodes. Run a synthetic token-scoring graph:
@@ -200,7 +209,7 @@ SiLU/SwiGLU and masked softmax nodes. Run a synthetic token-scoring graph:
 cargo run -p rci-runtime --example token-scores --locked
 ```
 
-Plans can also execute borrowed Q4_0/Q8_0 projections through
+Plans can also execute borrowed quantized projections through
 `Operator::QuantizedGemv` and `execute_with_packed` without decoding weights into
 plan-owned FP32 storage. See [runtime contracts](docs/RUNTIME_CORE.md) for packed
 binding rules, token namespaces, ownership and payload accounting. A complete
@@ -229,18 +238,28 @@ cargo run -p rci-attention --example kv-cache --locked
 
 See [persistent KV cache](docs/KV_CACHE.md) for append atomicity, staged
 transactions, capacity, rewind and reset semantics; `KvCache::rewind` supports
-reusing a shared prompt prefix. Runtime plans can now use
+reusing a shared prompt prefix. `PagedKvCache` adds lazily allocated block
+storage behind the same `KvCacheAccess` trait; cached execution accepts either
+backend and materializes the paged visible rows for the attention kernel.
+Runtime plans can now use
 `Operator::CachedAttention`, `Operator::CachedRope` and `execute_with_cache`,
 `LlamaSpec::layer_plan` builds a one-layer decoder plan, `LlamaSpec::model_plan`
 builds a full one-token decoder, `prefill`/`greedy_generate` run incremental
 prompt and decode steps, fixed-size batched prefill plus variable-prompt
-`prefill_batch_for` is available, seeded sampling with penalties is available,
-and `generate_text` adapts caller tokenizers. Reference SentencePiece and GPT-2 BPE
-tokenizers are available. In-graph dynamic resizing and model-family tokenizer
-normalization/pre-tokenization remain pending.
+`prefill_batch_for` and a bounded batch-plan cache are available, seeded
+sampling with penalties is available,
+`MultiSequenceScheduler` owns independent flat or paged per-sequence KV caches,
+interleaves prompt or decode rows under a configurable row budget, selects
+tokens greedily or with the existing sampler, and can fork a committed prefix
+(`fork_sequence`) by copying flat rows or sharing paged blocks with
+copy-on-write, and `generate_text`
+adapts caller tokenizers. Reference SentencePiece and GPT-2 BPE
+tokenizers are available, including explicit GPT-2/Llama-3 byte-level chunk
+boundaries. In-graph dynamic resizing and model-family tokenizer normalization
+remain pending.
 
-`rci-quant` decodes GGUF Q4_0/Q8_0 blocks and provides scalar dot/matvec
-references:
+`rci-quant` decodes GGUF Q4_0/Q4_1/Q5_0/Q5_1/Q8_0 blocks and provides scalar dot, matvec and fused multi-token
+matmul references:
 
 ```sh
 cargo run -p rci-quant --example dequantize --locked

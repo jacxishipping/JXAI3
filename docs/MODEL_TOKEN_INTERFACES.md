@@ -69,7 +69,18 @@ symbols, repeatedly merges the lowest-rank adjacent pair, then maps symbols to
 IDs. Decoding reverses the byte mapping and validates UTF-8. Token and byte
 limits use the same contract as other backends. Special tokens require explicit
 skipping. Special-token strings in input are not recognized specially, and no
-normalization is applied.
+Unicode normalization is applied.
+
+`Gpt2BpeTokenizer::with_pre_tokenizer` selects `ByteLevelPreTokenizer::Gpt2` or
+`Llama3` chunk boundaries before merging. The GPT-2 mode keeps contractions,
+optional leading spaces with letters/numbers, number runs and punctuation runs
+in one chunk. The Llama-3 mode groups at most three digits, allows one
+non-newline punctuation prefix before letters and attaches trailing CR/LF to
+punctuation. Chunking prevents merges across reference-like boundaries. It uses
+Rust's Unicode character classes rather than the exact model regex, so
+non-ASCII segmentation can differ. `LlamaSpec::gpt2_tokenizer(pre_tokenizer)`
+builds this type from GGUF `tokens`, `merges` and token types when the model
+label is `"gpt2"`.
 
 ## Abstract decoder metadata
 

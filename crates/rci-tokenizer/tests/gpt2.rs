@@ -242,3 +242,91 @@ fn decoding_rejects_characters_outside_the_byte_map() {
         })
     ));
 }
+
+fn tokenizer_with(
+    pieces: &[&str],
+    merges: &[&str],
+    pre_tokenizer: rci_tokenizer::ByteLevelPreTokenizer,
+) -> Gpt2BpeTokenizer {
+    Gpt2BpeTokenizer::with_pre_tokenizer(
+        pieces.iter().map(|piece| (*piece).to_owned()).collect(),
+        merges.iter().map(|merge| (*merge).to_owned()).collect(),
+        None,
+        SpecialTokens::default(),
+        pre_tokenizer,
+    )
+    .unwrap()
+}
+
+#[test]
+fn gpt2_boundaries_prevent_cross_category_merges() {
+    let default = tokenizer_with(
+        &["1", "a", "1a"],
+        &["1 a"],
+        rci_tokenizer::ByteLevelPreTokenizer::None,
+    );
+    let gpt2 = tokenizer_with(
+        &["1", "a", "1a"],
+        &["1 a"],
+        rci_tokenizer::ByteLevelPreTokenizer::Gpt2,
+    );
+    assert_eq!(
+        gpt2.pre_tokenizer(),
+        rci_tokenizer::ByteLevelPreTokenizer::Gpt2
+    );
+    assert_eq!(
+        default.encode("1a", EncodeOptions::default()).unwrap(),
+        [TokenId(2)]
+    );
+    assert_eq!(
+        gpt2.encode("1a", EncodeOptions::default()).unwrap(),
+        [TokenId(0), TokenId(1)]
+    );
+}
+
+#[test]
+fn llama3_groups_at_most_three_digits_and_prefixes_letters() {
+    let pieces = ["1", "2", "3", "4", "a", "12", "123", "1234", "-", "-a"];
+    let merges = ["1 2", "12 3", "123 4", "- a"];
+    let gpt2 = tokenizer_with(&pieces, &merges, rci_tokenizer::ByteLevelPreTokenizer::Gpt2);
+    let llama3 = tokenizer_with(
+        &pieces,
+        &merges,
+        rci_tokenizer::ByteLevelPreTokenizer::Llama3,
+    );
+    assert_eq!(
+        gpt2.encode("1234", EncodeOptions::default()).unwrap(),
+        [TokenId(7)]
+    );
+    assert_eq!(
+        llama3.encode("1234", EncodeOptions::default()).unwrap(),
+        [TokenId(6), TokenId(3)]
+    );
+    assert_eq!(
+        gpt2.encode("-a", EncodeOptions::default()).unwrap(),
+        [TokenId(8), TokenId(4)]
+    );
+    assert_eq!(
+        llama3.encode("-a", EncodeOptions::default()).unwrap(),
+        [TokenId(9)]
+    );
+}
+
+#[test]
+fn pre_tokenized_chunks_still_round_trip() {
+    let tokenizer = Gpt2BpeTokenizer::with_pre_tokenizer(
+        pieces(),
+        merges(),
+        Some(types()),
+        specials(),
+        rci_tokenizer::ByteLevelPreTokenizer::Gpt2,
+    )
+    .unwrap();
+    for text in ["", "hello", "hello hello"] {
+        let ids = tokenizer.encode(text, EncodeOptions::default()).unwrap();
+        assert_eq!(
+            tokenizer.decode(&ids, DecodeOptions::default()).unwrap(),
+            text
+        );
+    }
+}

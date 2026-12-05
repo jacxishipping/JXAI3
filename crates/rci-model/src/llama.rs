@@ -3,7 +3,7 @@
 //! Validation proves that the required hyperparameters are present and the
 //! complete expected tensor set has the documented GGUF dimensions and a
 //! recognized storage type. Optional loading either decodes every validated range
-//! into owning FP32 storage or borrows packed Q4_0/Q8_0 matrices while decoding
+//! into owning FP32 storage or borrows packed quantized matrices while decoding
 //! only normalization vectors. Neither path builds a graph or enables inference.
 
 use crate::weights::{WeightError, decode_tensor, packed_matrix};
@@ -12,7 +12,10 @@ use rci_gguf::{GgufInfo, MetadataValue, TensorInfo, TensorType};
 use rci_quant::QuantizedMatrix;
 use rci_runtime::{RopeConfig, RopeLayout};
 use rci_tensor::OwnedTensor;
-use rci_tokenizer::{SentencePieceTokenizer, SpecialTokens, TokenId, TokenizerError, Vocabulary};
+use rci_tokenizer::{
+    ByteLevelPreTokenizer, Gpt2BpeTokenizer, SentencePieceTokenizer, SpecialTokens, TokenId,
+    TokenizerError, Vocabulary,
+};
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -150,7 +153,25 @@ impl From<ModelError> for LlamaError {
 pub struct LlamaRopeSpec {
     rotary_width: usize,
     base: f32,
-    position_scale: f32,
+    scaling: LlamaRopeScaling,
+}
+/// RoPE scaling represented by checkpoint metadata.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum LlamaRopeScaling {
+    /// No position scaling.
+    None,
+    /// Positions are divided by `factor`.
+    Linear { factor: f32 },
+    /// YaRN frequency interpolation with an optional attention amplitude.
+    Yarn {
+        original_context: u32,
+        beta_fast: f32,
+        beta_slow: f32,
+        attention_factor: Option<f32>,
+    },
+    /// Dynamic-NTK base adjustment from the original context to the model
+    /// context length.
+    DynamicNtk { original_context: u32 },
 }
 impl LlamaRopeSpec {
     pub fn rotary_width(&self) -> usize {
@@ -159,8 +180,15 @@ impl LlamaRopeSpec {
     pub fn base(&self) -> f32 {
         self.base
     }
+    /// Linear position divisor, or one when another scaling mode applies.
     pub fn position_scale(&self) -> f32 {
-        self.position_scale
+        match self.scaling {
+            LlamaRopeScaling::Linear { factor } => factor,
+            _ => 1.0,
+        }
+    }
+    pub fn scaling(&self) -> LlamaRopeScaling {
+        self.scaling
     }
 }
 
@@ -228,8 +256,8 @@ impl LlamaSpec {
                 "frequency base must be finite and greater than one",
             ));
         }
-        let position_scale = match optional_string(&info.metadata, "llama.rope.scaling.type")? {
-            None | Some("none") => 1.,
+        let scaling = match optional_string(&info.metadata, "llama.rope.scaling.type")? {
+            None | Some("none") => LlamaRopeScaling::None,
             Some("linear") => {
                 let factor = optional_f32(&info.metadata, "llama.rope.scaling.factor")?.ok_or(
                     LlamaError::InvalidRopeMetadata("linear rope scaling requires a factor"),
@@ -239,7 +267,56 @@ impl LlamaSpec {
                         "rope scaling factor must be finite and positive",
                     ));
                 }
-                factor
+                LlamaRopeScaling::Linear { factor }
+            }
+            Some("yarn") => {
+                let original =
+                    optional_u64(&info.metadata, "llama.rope.scaling.original_context_length")?
+                        .ok_or(LlamaError::InvalidRopeMetadata(
+                            "YaRN rope scaling requires an original context length",
+                        ))?;
+                let original_context = u32::try_from(original).map_err(|_| {
+                    LlamaError::ValueOutOfRange("llama.rope.scaling.original_context_length")
+                })?;
+                let beta_fast = optional_f32(&info.metadata, "llama.rope.scaling.yarn_beta_fast")?
+                    .unwrap_or(32.0);
+                let beta_slow = optional_f32(&info.metadata, "llama.rope.scaling.yarn_beta_slow")?
+                    .unwrap_or(1.0);
+                let attention_factor =
+                    optional_f32(&info.metadata, "llama.rope.scaling.attn_factor")?;
+                if original_context == 0
+                    || !beta_fast.is_finite()
+                    || !beta_slow.is_finite()
+                    || beta_fast <= beta_slow
+                    || beta_slow <= 0.0
+                    || attention_factor.is_some_and(|factor| !factor.is_finite() || factor <= 0.0)
+                {
+                    return Err(LlamaError::InvalidRopeMetadata(
+                        "invalid YaRN rope scaling parameters",
+                    ));
+                }
+                LlamaRopeScaling::Yarn {
+                    original_context,
+                    beta_fast,
+                    beta_slow,
+                    attention_factor,
+                }
+            }
+            Some("dynamic_ntk") => {
+                let original =
+                    optional_u64(&info.metadata, "llama.rope.scaling.original_context_length")?
+                        .ok_or(LlamaError::InvalidRopeMetadata(
+                            "dynamic-NTK rope scaling requires an original context length",
+                        ))?;
+                let original_context = u32::try_from(original).map_err(|_| {
+                    LlamaError::ValueOutOfRange("llama.rope.scaling.original_context_length")
+                })?;
+                if original_context == 0 {
+                    return Err(LlamaError::InvalidRopeMetadata(
+                        "dynamic-NTK original context length must be positive",
+                    ));
+                }
+                LlamaRopeScaling::DynamicNtk { original_context }
             }
             Some(other) => return Err(LlamaError::UnsupportedRopeScaling(other.into())),
         };
@@ -251,7 +328,7 @@ impl LlamaSpec {
             rope: LlamaRopeSpec {
                 rotary_width,
                 base,
-                position_scale,
+                scaling,
             },
             tied_output: false,
         };
@@ -297,6 +374,33 @@ impl LlamaSpec {
             add_dummy_prefix,
         )
     }
+    /// Build a GPT-2-style byte-level BPE tokenizer from preserved GGUF arrays.
+    ///
+    /// Merges are required. `tokenizer.ggml.model`, when present, must be
+    /// `"gpt2"`. Pre-tokenization chunking is explicit because GGUF does not
+    /// carry a portable model-family regex key.
+    pub fn gpt2_tokenizer(
+        &self,
+        pre_tokenizer: ByteLevelPreTokenizer,
+    ) -> Result<Gpt2BpeTokenizer, TokenizerError> {
+        if let Some(model) = self.tokenizer.model.as_deref() {
+            if model != "gpt2" {
+                return Err(TokenizerError::UnsupportedModel(model.into()));
+            }
+        }
+        let merges = self
+            .tokenizer
+            .merges
+            .clone()
+            .ok_or(TokenizerError::MissingMerges)?;
+        Gpt2BpeTokenizer::with_pre_tokenizer(
+            self.tokenizer.tokens.clone(),
+            merges,
+            self.tokenizer.token_types.clone(),
+            self.metadata.vocabulary().specials(),
+            pre_tokenizer,
+        )
+    }
     pub fn rms_epsilon(&self) -> f32 {
         self.rms_epsilon
     }
@@ -319,14 +423,52 @@ impl LlamaSpec {
     pub fn rope_config_with_layout(&self, layout: RopeLayout) -> Result<RopeConfig, LlamaError> {
         let context = u32::try_from(self.metadata.dimensions().context_length)
             .map_err(|_| LlamaError::ValueOutOfRange("llama.context_length"))?;
-        RopeConfig::new(
-            self.rope.rotary_width,
-            self.rope.base,
-            self.rope.position_scale,
-            context,
-            layout,
-        )
-        .map_err(|_| LlamaError::InvalidRopeMetadata("rotary configuration is invalid"))
+        let config = match self.rope.scaling {
+            LlamaRopeScaling::None => {
+                RopeConfig::new(self.rope.rotary_width, self.rope.base, 1.0, context, layout)
+            }
+            LlamaRopeScaling::Linear { factor } => RopeConfig::new(
+                self.rope.rotary_width,
+                self.rope.base,
+                factor,
+                context,
+                layout,
+            ),
+            LlamaRopeScaling::Yarn {
+                original_context,
+                beta_fast,
+                beta_slow,
+                attention_factor,
+            } => RopeConfig::yarn(
+                self.rope.rotary_width,
+                self.rope.base,
+                original_context,
+                context,
+                beta_fast,
+                beta_slow,
+                layout,
+            )
+            .and_then(|config| match attention_factor {
+                Some(amplitude) => RopeConfig::with_frequency_scales(
+                    self.rope.rotary_width,
+                    self.rope.base,
+                    1.0,
+                    context,
+                    layout,
+                    config.frequency_scales(),
+                    amplitude,
+                ),
+                None => Ok(config),
+            }),
+            LlamaRopeScaling::DynamicNtk { original_context } => RopeConfig::dynamic_ntk(
+                self.rope.rotary_width,
+                self.rope.base,
+                original_context,
+                context,
+                layout,
+            ),
+        };
+        config.map_err(|_| LlamaError::InvalidRopeMetadata("rotary configuration is invalid"))
     }
     /// True when `output.weight` is absent and the token embedding supplies the
     /// untied output projection.
@@ -426,7 +568,14 @@ fn required_tensor_count(block_count: usize, tied_output: bool) -> Result<usize,
 fn supported_type(tensor_type: TensorType) -> bool {
     matches!(
         tensor_type,
-        TensorType::F32 | TensorType::F16 | TensorType::BF16 | TensorType::Q4_0 | TensorType::Q8_0
+        TensorType::F32
+            | TensorType::F16
+            | TensorType::BF16
+            | TensorType::Q4_0
+            | TensorType::Q4_1
+            | TensorType::Q5_0
+            | TensorType::Q5_1
+            | TensorType::Q8_0
     )
 }
 
@@ -972,7 +1121,7 @@ fn load_one(
 }
 
 /// Borrowed packed weights for one validated Llama layer. Projection matrices
-/// stay in their Q4_0/Q8_0 encoding; only normalization vectors are decoded.
+/// stay in their Q4_0/Q4_1/Q5_0/Q5_1/Q8_0 encoding; only normalization vectors are decoded.
 #[derive(Debug)]
 pub struct PackedLlamaLayer<'a> {
     attn_norm: OwnedTensor<f32>,
@@ -1075,7 +1224,7 @@ impl LlamaSpec {
     /// Borrow every quantized projection from `storage` and decode only the
     /// rank-one normalization vectors. `max_scalar_bytes` bounds retained FP32
     /// numerator storage; packed matrices add no allocation. Matrices must be
-    /// Q4_0/Q8_0.
+    /// Q4_0/Q4_1/Q5_0/Q5_1/Q8_0.
     pub fn load_packed<'a>(
         &self,
         info: &GgufInfo,

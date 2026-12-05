@@ -10,7 +10,7 @@ use crate::{
     stop_reached,
 };
 use rci_kernels::registry::KernelRegistry;
-use rci_runtime::KvCache;
+use rci_runtime::KvCacheAccess;
 use rci_tokenizer::{DecodeOptions, EncodeOptions, TokenId, Tokenizer, TokenizerError};
 
 /// Failure while adapting text to token IDs or back.
@@ -86,7 +86,7 @@ pub struct GeneratedText {
 pub fn generate_text(
     model: &LlamaModelPlan,
     weights: &PackedLlamaWeights<'_>,
-    cache: &mut KvCache,
+    cache: &mut dyn KvCacheAccess,
     registry: &KernelRegistry,
     tokenizer: &dyn Tokenizer,
     prompt: &str,

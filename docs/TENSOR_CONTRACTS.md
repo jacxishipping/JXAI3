@@ -52,7 +52,8 @@ prevents an external type from claiming a mismatched dtype. F16 and BF16 have
 metadata byte sizes but no typed view implementation yet. Raw bytes cannot be
 passed off as float or quantized values.
 
-Q4_0 and Q8_0 describe 32-element blocks of 18 and 34 encoded bytes. For these
+Q4_0, Q4_1, Q5_0, Q5_1 and Q8_0 describe 32-element blocks of 18, 20, 22, 24
+and 34 encoded bytes. For these
 packed dtypes, TensorMetadata accepts only contiguous row-major shapes whose
 element count is block-aligned, computes logical/storage bytes from block
 count, and rejects strided layouts and unaligned shapes explicitly. Packed

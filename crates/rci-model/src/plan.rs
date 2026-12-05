@@ -24,7 +24,7 @@ pub struct LlamaFfnPlan {
 impl LlamaFfnPlan {
     /// Build the FFN plan from a validated spec. Both the embedding and
     /// feed-forward widths must be 32-element block aligned because every
-    /// projection is a Q4_0/Q8_0 packed GEMV.
+    /// projection is a packed quantized GEMV.
     pub fn new(spec: &LlamaSpec, limits: PlanLimits) -> Result<Self, RuntimeError> {
         let dimensions = spec.metadata().dimensions();
         let embedding = dimensions.embedding_length;

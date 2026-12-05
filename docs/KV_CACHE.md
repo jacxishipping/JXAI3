@@ -32,6 +32,37 @@ Empty appends are accepted and report the current position. Appended rows are
 copied in GGUF/attention order `[row, head, channel]`; strided source views are
 supported through checked element access.
 
+## Paged block storage
+
+`PagedKvCache` is a single-sequence block cache. `PagedKvCacheConfig::new(
+max_context, block_size, kv_heads, head_dim, layers)` maps logical rows through
+a block table and allocates a block only when an append first needs it. Each
+block owns `[block_size, kv_heads, head_dim]` key and value tensors for every
+layer; `block_bytes()` reports the retained cost of one fully allocated block.
+
+`append()` validates all layers and the absolute capacity before allocating.
+If a block allocation would exceed the `max_bytes` ceiling, the append fails
+with `ByteLimit` and the newly reserved blocks are released, leaving the table,
+cursor and retained bytes unchanged. `rewind(position)` releases whole trailing
+blocks and keeps a partially used block; `reset()` releases every block.
+
+`PagedKvCache` supports the same staged multi-layer transaction contract as the
+flat cache. `KvCacheAccess::keys_staged` and `values_staged` expose the committed
+prefix plus the calling layer's staged rows: the flat cache returns a borrowed
+view, while the paged cache materializes the visible rows into
+`[position, kv_heads, head_dim]` flat vectors. Runtime cached execution accepts
+either backend through `KvCacheAccess`, so `PagedKvCache` now works with model
+prefill and decode.
+
+Attention itself still consumes contiguous views. This is not a gather-based
+paged-attention kernel: the paged recency storage copies each visible layer
+before attention. `PagedKvCache::fork_prefix` creates an independent cache over the
+same committed blocks, and `MultiSequenceScheduler::fork_sequence` prefills only
+the suffix while reusing a source sequence's prefix. The fork starts at the
+source position with its own table and cursor. Appending into a shared partial
+block copies that block first; full shared blocks remain shared. Populated
+blocks are not evicted.
+
 ## Staged multi-layer transactions
 
 `stage(layer, keys, values)` writes one layer's rows beyond the committed
@@ -86,8 +117,12 @@ cargo run -p rci-attention --example kv-cache --locked
 
 ## Limits
 
-- No block allocator, paged cache, eviction, sliding window or multi-session
-  sharing. `rewind` truncates one cursor; it does not preserve branches.
+- `PagedKvCache` provides lazy block allocation and integrates through
+  `KvCacheAccess`, but attention materializes layer copies rather than
+  gathering blocks. Explicit `fork_prefix` and scheduler `fork_sequence` share
+  committed blocks; sharing is not automatic, and there is no block eviction or
+  sliding window. `rewind` truncates one cursor; it does not preserve branches.
+  `MultiSequenceScheduler` uses one flat or paged cache per sequence.
 - Full-model plans, incremental prefill, batched prefill, reusable decoder state,
   greedy and seeded sampled generation, text adaptation and reference
   SentencePiece/GPT-2 tokenizers exist.
@@ -96,5 +131,6 @@ cargo run -p rci-attention --example kv-cache --locked
   and full-model Llama plans exist; a plan that stages a subset of a
   multi-layer cache cannot commit. `rci-model::prefill`, `greedy_decode` and
   `greedy_generate` reuse a full-model plan across steps. Batched prefill,
-  sampling and tokenizer integration are still pending.
+  sampling, tokenizer integration and flat/paged multi-sequence scheduling
+  exist.
 - Capacity is charged by retained Vec capacity, not by physical RSS.

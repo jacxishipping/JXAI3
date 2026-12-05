@@ -9,6 +9,8 @@
 
 use rci_tensor::{DType, OwnedTensor, TensorError, TensorMetadata, TensorShape, TensorView};
 
+use crate::{KvCacheAccess, KvLayerView};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KvCacheConfig {
     max_context: usize,
@@ -280,6 +282,32 @@ impl KvCache {
     /// overhead.
     pub fn retained_bytes(&self) -> u64 {
         self.retained_bytes
+    }
+    /// Copy the committed prefix into a new full-context cache.
+    ///
+    /// Staged rows are rejected. The new cache retains its own buffers and can
+    /// diverge without changing this cache.
+    pub fn fork_prefix(&self, max_bytes: u64) -> Result<Self, KvCacheError> {
+        if self.has_staged() {
+            return Err(KvCacheError::StagingInProgress);
+        }
+        let mut fork = Self::new(self.config, max_bytes)?;
+        if self.length == 0 {
+            return Ok(fork);
+        }
+        let mut keys = Vec::new();
+        let mut values = Vec::new();
+        keys.try_reserve_exact(self.config.layers)
+            .map_err(|_| TensorError::AllocationFailed)?;
+        values
+            .try_reserve_exact(self.config.layers)
+            .map_err(|_| TensorError::AllocationFailed)?;
+        for layer in 0..self.config.layers {
+            keys.push(self.layer_keys(layer)?);
+            values.push(self.layer_values(layer)?);
+        }
+        fork.append(&keys, &values)?;
+        Ok(fork)
     }
     /// Append `rows` to every layer. All views must be `[rows, kv_heads,
     /// head_dim]` F32. Validation covers every layer before any row is written,
@@ -561,7 +589,7 @@ fn shape_rows(
     view_rows(&views[layer], layer, config)
 }
 
-fn view_rows(
+pub(crate) fn view_rows(
     view: &TensorView<'_, f32>,
     layer: usize,
     config: &KvCacheConfig,
@@ -596,5 +624,40 @@ fn copy_into(
                 destination[offset] = value;
             }
         }
+    }
+}
+
+impl KvCacheAccess for KvCache {
+    fn config(&self) -> KvCacheConfig {
+        self.config
+    }
+    fn position(&self) -> usize {
+        self.position()
+    }
+    fn has_staged(&self) -> bool {
+        self.has_staged()
+    }
+    fn stage(
+        &mut self,
+        layer: usize,
+        keys: &TensorView<'_, f32>,
+        values: &TensorView<'_, f32>,
+    ) -> Result<usize, KvCacheError> {
+        self.stage(layer, keys, values)
+    }
+    fn commit(&mut self) -> Result<usize, KvCacheError> {
+        self.commit()
+    }
+    fn abort_staged(&mut self) {
+        self.abort_staged();
+    }
+    fn keys_staged(&self, layer: usize) -> Result<KvLayerView<'_>, KvCacheError> {
+        self.layer_keys_staged(layer).map(KvLayerView::Borrowed)
+    }
+    fn values_staged(&self, layer: usize) -> Result<KvLayerView<'_>, KvCacheError> {
+        self.layer_values_staged(layer).map(KvLayerView::Borrowed)
+    }
+    fn fork_prefix(&self, max_bytes: u64) -> Result<Box<dyn KvCacheAccess>, KvCacheError> {
+        KvCache::fork_prefix(self, max_bytes).map(|cache| Box::new(cache) as Box<dyn KvCacheAccess>)
     }
 }

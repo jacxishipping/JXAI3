@@ -38,7 +38,7 @@ caller passes the matching `QuantizedMatrix` views to
 `ExecutionPlan::execute_with_packed`. The execution borrows them for that call;
 decoded FP32 projections are never materialized.
 
-Both `D` and `F` must be multiples of the 32-element Q4_0/Q8_0 block width,
+Both `D` and `F` must be multiples of the 32-element quantized block width,
 because each packed row is block encoded. Construction rejects a misaligned
 column count with `RuntimeError::InvalidPackedWeight`.
 
@@ -59,8 +59,8 @@ the payload budget.
 - One token and one FFN block per plan.
 - The plan does not include Q/K/V projection, RoPE, attention or cache state.
 - It does not read logits, apply the final norm, or sample tokens.
-- Scalar Q4_0/Q8_0 evaluation only; no SIMD, fused dequantization or
-  performance claim.
+- Scalar packed evaluation only; `matmul` fuses block decode with accumulation,
+  but there is no SIMD or separately dequantized GEMM.
 - The plan is derived from a validated tensor map, so its dimensions inherit the
   spec's checked arithmetic, but it remains untrusted-input-safe only through the
   runtime's normal shape/capacity validation.
@@ -69,7 +69,8 @@ the payload budget.
 
 `LlamaSpec::layer_plan(rope, attention_scale, limits)` extends the FFN plan to
 one complete decoder layer for a single token. It uses `ExecutionPlan::execute_with_cache`,
-so execution must supply a **one-layer** `KvCache` at the layer's position.
+so execution must supply a **one-layer** `KvCache` or `PagedKvCache` at the
+layer's position.
 `LlamaSpec::rope_config()` derives RoPE parameters from `llama.rope.*` when
 available; callers can still supply an explicit `RopeConfig`. The attention
 scale remains explicit.
@@ -141,8 +142,9 @@ the 20-node layer graph; the final two nodes apply `output_norm` and a packed
 GEMV to logits. `LlamaSpec::rope_config()` provides the common metadata-derived
 `RopeConfig` using split-half pairing; `rope_config_with_layout` selects
 interleaved pairing explicitly for checkpoints that need it. GGUF carries no
-portable layout key, so layout is not auto-detected. Execution uses `execute_with_cache` and requires one `KvCache`
-whose layer count equals the model block count. `cache_config()` returns the
+portable layout key, so layout is not auto-detected. Execution uses `execute_with_cache` and requires one cache
+implementing `KvCacheAccess` whose layer count equals the model block count;
+`PagedKvCache` is accepted and materializes visible rows for attention. `cache_config()` returns the
 matching context, KV-head, head-width and layer configuration. All blocks share
 the cache cursor, so one call advances every layer by one token.
 
@@ -155,6 +157,10 @@ runs that graph once and advances the shared cache by the whole prompt.
 `LlamaSpec::prefill_batch_for` wraps this for a prompt of any nonempty length:
 it builds a plan for exactly that many rows and executes it, so callers do not
 predeclare a fixed count. Empty input returns `None` without touching the cache.
+`LlamaBatchPlanCache` wraps a cloned spec and keeps validated plans keyed by
+token count in bounded least-recently-used order; `plan` returns a cached plan
+or builds one, `prefill` executes it, and `greedy_generate`/`sample_generate`
+continue from the final row. A failed build leaves the cache unchanged.
 Each `LlamaBatchPlan` also carries a one-token decode plan sharing its cache
 configuration, exposed by `decoder()`. `greedy_generate_batched` and
 `sample_generate_batched` use it to select from the final prompt row and decode
@@ -166,8 +172,9 @@ batched generation paths with their incremental counterparts.
 tokens one at a time and returns the final token's logits. This is incremental
 prefill, not a batched multi-token graph; every call advances the shared cache
 by one position per token. `LlamaDecoder` exposes the same loop as reusable
-state: construct it once and call `prefill`, `step` and `position` repeatedly
-while it holds the cache borrow. `KvCache::rewind(position)` truncates the
+state: construct it once and call `prefill`, `step`, `position`, the greedy
+decode/generate methods or the sampled decode/generate methods repeatedly while
+it holds the cache borrow. `KvCache::rewind(position)` truncates the
 committed prefix so a caller can reuse a shared prompt prefix before prefilling
 the rest. `greedy_decode(model, weights, cache, registry,
 first_token, GreedyOptions)` continues from an established position, selecting
@@ -183,24 +190,58 @@ token list but not executed, so the cache ends before it, and the returned text
 is truncated before the first marker. The model still embeds no checkpoint
 tokenizer, and matching vocabulary size alone does not prove ID compatibility.
 
+## Multi-sequence schedule
+
+`MultiSequenceScheduler` owns one cache and prompt cursor per sequence and
+shares the model plan, normalization inputs, packed projections and registry.
+`add_sequence(prompt, SequenceOptions)` requires a nonempty prompt and records
+per-sequence `max_steps`, a single-token stop and owned stop sequences.
+`add_sequence_with` additionally accepts `SequenceSelection::Greedy` or
+`SequenceSelection::Sampled { sampling, penalties }`, constructing an
+independent sampler per sequence. Sampled history starts with the prompt and
+then each selected token. `step()` advances up to the current `row_budget`
+active sequences round-robin; a row is one prompt token or one decode token.
+`set_row_budget` changes the limit between steps and `run()` drains all active
+work. The default flat cache reserves the full context, while `new_paged` or
+`new_with_cache_kind` allocate a `PagedKvCache` per sequence with lazy blocks.
+`fork_sequence(source, suffix, options)` starts a new sequence from the source's
+committed cache prefix and prefills only the suffix; its generated tokens and
+limits apply to the suffix. `fork_sequence_with` also accepts a selection, whose
+sampled history starts at the suffix. The flat backend copies the prefix, while
+paged forks share committed blocks and copy a shared partial block before
+writing.
+
+Generated tokens, cache positions and completion match independent
+`greedy_generate` runs under interleaving. Stop tokens and stop sequences are
+included in the result and are not executed; an exhausted max-step executes its
+final selected token. The scheduler does not detect shared prefixes
+automatically, fuse sequences into one graph, admit requests dynamically or
+evict blocks.
+
 ## Current limits
 
 - Batched plans have a fixed token count; `prefill_batch_for` rebuilds one per
-  prompt length. A batch plan embeds its own one-token decode plan, so batched
-  generation does not accept a separately configured decoder. There are no
-  parallel sequences or in-graph dynamic shape resizing.
-- `llama.rope.dimension_count`, `llama.rope.freq_base` and linear scaling type
-  plus factor are parsed. Layout is explicit via `rope_config_with_layout`;
-  automatic per-checkpoint detection, YaRN/dynamic NTK scaling and
-  frequency-factor arrays are not supported. Attention scale remains explicit.
-- Packed Q4_0/Q8_0 projections only for model execution; FP32 owning weights
+  prompt length unless `LlamaBatchPlanCache` already holds that length. A batch
+  plan embeds its own one-token decode plan, so batched
+  generation does not accept a separately configured decoder. Multi-sequence
+  scheduling interleaves independent one-token rows; there is no fused
+  multi-sequence graph or in-graph dynamic shape resizing.
+- `llama.rope.dimension_count`, `llama.rope.freq_base`, linear scaling plus
+  factor, YaRN parameters (`original_context_length`, `yarn_beta_fast`,
+  `yarn_beta_slow`, `attn_factor`) and a fixed `dynamic_ntk` original context
+  are parsed. `RopeConfig::with_frequency_scales` accepts up to 128 per-pair
+  frequency multipliers. Layout remains explicit via `rope_config_with_layout`;
+  automatic per-checkpoint layout detection is not supported. Attention scale
+  remains explicit.
+- Packed quantized projections only for model execution; FP32 owning weights
   are a separate loading result.
 - Greedy argmax plus seeded temperature, top-k and top-p sampling with
   repetition, frequency and presence penalties. Text generation uses a
   caller-supplied tokenizer, supports greedy or sampled decoding and text-level
   stop strings. `SentencePieceTokenizer` implements score-ranked BPE merges and
-  `<0xXX>` byte fallback from GGUF pieces/scores, but applies no normalization
-  or model-family pre-tokenization; no architecture-registry entry is embedded.
-- Scalar reference kernels only; no SIMD, fused dequantization or performance
-  claim. Actual checkpoint provenance and inference qualification remain
+  `<0xXX>` byte fallback from GGUF pieces/scores, but applies no normalization;
+  the GPT-2 byte-level tokenizer can apply explicit GPT-2/Llama-3 chunk
+  boundaries. No architecture-registry entry is embedded.
+- Scalar reference kernels only; fused block-decode matmul exists, but there is
+  no SIMD or separately dequantized GEMM or performance claim. Actual checkpoint provenance and inference qualification remain
   separate work.

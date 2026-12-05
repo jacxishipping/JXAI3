@@ -1,13 +1,14 @@
 //! Token-ID validation, tokenizer contracts, a synthetic UTF-8 byte fixture, a
 //! reference SentencePiece-style BPE and a GPT-2-style byte-level BPE over
 //! caller-supplied pieces. The byte fixture is not a checkpoint tokenizer; the
-//! real BPE types do not normalize text or apply model-family pre-tokenization.
+//! real BPE types do not normalize text. The GPT-2 BPE can optionally apply
+//! reference-like GPT-2 or Llama-3 chunk boundaries before merging.
 
 #![deny(unsafe_code)]
 
 mod bpe;
 mod spm;
-pub use bpe::Gpt2BpeTokenizer;
+pub use bpe::{ByteLevelPreTokenizer, Gpt2BpeTokenizer};
 pub use spm::SentencePieceTokenizer;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -108,6 +109,7 @@ pub enum TokenizerError {
     ArithmeticOverflow,
     AllocationFailed,
     MissingScores,
+    MissingMerges,
     UnsupportedModel(String),
     DuplicateToken(String),
     ScoreLengthMismatch { expected: usize, actual: usize },
@@ -144,6 +146,7 @@ impl std::fmt::Display for TokenizerError {
             Self::ArithmeticOverflow => write!(f, "tokenizer size overflow"),
             Self::AllocationFailed => write!(f, "cannot allocate tokenizer output"),
             Self::MissingScores => write!(f, "tokenizer scores are required"),
+            Self::MissingMerges => write!(f, "tokenizer merges are required"),
             Self::UnsupportedModel(model) => {
                 write!(f, "unsupported tokenizer model {model:?}")
             }

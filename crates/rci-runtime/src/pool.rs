@@ -1,6 +1,7 @@
 //! Bounded request-level parallelism. Operators within each request stay serial.
 use crate::{ExecutionPlan, ExecutionStorage, RuntimeError, TokenInput};
 use rci_kernels::registry::{KernelRegistry, SelectionReport};
+use rci_quant::OwnedQuantizedMatrix;
 use rci_tensor::OwnedTensor;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
@@ -147,6 +148,57 @@ impl WorkerPool {
                 })
             });
             // An abandoned handle releases its results rather than blocking a worker.
+            let _ = sender.send(result);
+        });
+        self.enqueue(task)?;
+        Ok(JobHandle { receiver })
+    }
+    /// Submit a request that borrows packed weights from owned byte buffers.
+    ///
+    /// Shapes are validated before enqueue; the matrices move into the request
+    /// and are released with the result. Packed bytes are not charged to
+    /// `max_payload_bytes`, so callers sharing many jobs should reserve them
+    /// outside the pool budget.
+    pub fn try_submit_packed(
+        &self,
+        plan: Arc<ExecutionPlan>,
+        registry: Arc<KernelRegistry>,
+        inputs: Vec<OwnedTensor<f32>>,
+        packed: Vec<OwnedQuantizedMatrix>,
+    ) -> Result<JobHandle, PoolError> {
+        self.try_submit_packed_with_tokens(plan, registry, inputs, packed, Vec::new())
+    }
+    /// Submit packed weights together with separate owned u32 token buffers.
+    pub fn try_submit_packed_with_tokens(
+        &self,
+        plan: Arc<ExecutionPlan>,
+        registry: Arc<KernelRegistry>,
+        inputs: Vec<OwnedTensor<f32>>,
+        packed: Vec<OwnedQuantizedMatrix>,
+        tokens: Vec<TokenInput>,
+    ) -> Result<JobHandle, PoolError> {
+        plan.validate_inputs(&inputs, &tokens)
+            .map_err(PoolError::Execution)?;
+        let borrowed: Vec<_> = packed.iter().map(OwnedQuantizedMatrix::as_matrix).collect();
+        plan.validate_packed(&borrowed)
+            .map_err(PoolError::Execution)?;
+        let lease = Lease::acquire(Arc::clone(&self.budget), plan.limits.max_payload_bytes)?;
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let task = Box::new(move || {
+            let result = catch_request(|| {
+                let borrowed: Vec<_> = packed.iter().map(OwnedQuantizedMatrix::as_matrix).collect();
+                let storage = plan
+                    .execute_storage(&inputs, &tokens, &borrowed, &registry)
+                    .map_err(PoolError::Execution)?;
+                let mut lease = lease;
+                lease.shrink(storage.retained_payload_bytes);
+                Ok(OwnedExecution {
+                    inputs,
+                    tokens,
+                    storage,
+                    _lease: lease,
+                })
+            });
             let _ = sender.send(result);
         });
         self.enqueue(task)?;
