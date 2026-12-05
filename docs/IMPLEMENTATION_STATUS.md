@@ -1097,10 +1097,12 @@ real weights. An end-to-end `generate_text` test on the FP32 file uses the
 metadata-derived SentencePiece tokenizer with an added BOS, then asserts both
 the generated token IDs and the decoded text for `"Once upon a time"`; both
 match llama.cpp b13005 exactly, exercising encode, generation and decode across
-the real checkpoint boundary. This extends parity from one 260K checkpoint to a
-larger model, several packed formats, a longer batched prompt and a text-level
-round trip; it still does not establish other model families, long contexts or
-performance.
+the real checkpoint boundary. A second tokenizer test pins six ASCII prompts
+(with and without BOS) covering leading/trailing whitespace, punctuation,
+digits and multi-word merges, all matching `llama-tokenize`. This extends parity
+from one 260K checkpoint to a larger model, several packed formats, a longer
+batched prompt and text/tokenizer round trips; it still does not establish other
+model families, long contexts or performance.
 
 ## Next work
 

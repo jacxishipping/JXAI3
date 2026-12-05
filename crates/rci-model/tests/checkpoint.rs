@@ -16,7 +16,7 @@ use rci_model::{
     GreedyOptions, LlamaSpec, TextOptions, generate_text, greedy_generate, greedy_generate_batched,
 };
 use rci_runtime::{KvCache, PlanLimits};
-use rci_tokenizer::{DecodeOptions, EncodeOptions};
+use rci_tokenizer::{DecodeOptions, EncodeOptions, Tokenizer};
 
 const BUDGET: u64 = 512 * 1024 * 1024;
 
@@ -319,4 +319,58 @@ fn stories15m_f32_text_matches_reference() {
         generated.text,
         ", there was a little girl named Lily. She loved to play outside in"
     );
+}
+
+#[test]
+#[ignore = "requires RCI_CHECKPOINT_15M or /tmp/stories15M.gguf"]
+fn stories15m_f32_tokenizer_matches_reference() {
+    let path = checkpoint_path("RCI_CHECKPOINT_15M", "/tmp/stories15M.gguf");
+    let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("cannot read {path}: {e}"));
+    let mut reader = BufReader::new(std::io::Cursor::new(&bytes));
+    let info = GgufInfo::read(&mut reader, &ParseLimits::default()).unwrap();
+    let spec = LlamaSpec::from_gguf(&info).unwrap();
+    let tokenizer = spec.sentence_piece_tokenizer().unwrap();
+    let cases: [(&str, &[u32]); 6] = [
+        ("Once upon a time", &[9038, 2501, 263, 931]),
+        (
+            "Once upon a time, there was a little girl named Lily.",
+            &[
+                9038, 2501, 263, 931, 29892, 727, 471, 263, 2217, 7826, 4257, 365, 2354, 29889,
+            ],
+        ),
+        ("Hello world", &[15043, 3186]),
+        (
+            " The quick brown fox",
+            &[29871, 450, 4996, 17354, 1701, 29916],
+        ),
+        (
+            "2 + 2 = 4",
+            &[29871, 29906, 718, 29871, 29906, 353, 29871, 29946],
+        ),
+        ("  leading and trailing  ", &[259, 8236, 322, 25053, 259]),
+    ];
+    for (text, expected) in cases {
+        let ids: Vec<u32> = tokenizer
+            .encode(text, EncodeOptions::default())
+            .unwrap()
+            .into_iter()
+            .map(|id| id.0)
+            .collect();
+        assert_eq!(ids, expected, "{text:?}");
+        let with_bos: Vec<u32> = tokenizer
+            .encode(
+                text,
+                EncodeOptions {
+                    add_bos: true,
+                    ..EncodeOptions::default()
+                },
+            )
+            .unwrap()
+            .into_iter()
+            .map(|id| id.0)
+            .collect();
+        let mut expected_with_bos = vec![1];
+        expected_with_bos.extend_from_slice(expected);
+        assert_eq!(with_bos, expected_with_bos, "{text:?} with BOS");
+    }
 }
