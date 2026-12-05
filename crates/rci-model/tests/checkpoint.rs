@@ -168,3 +168,20 @@ fn stories15m_q4_0_matches_reference() {
     ];
     run_cases(&path, 6, 288, &cases);
 }
+
+#[test]
+#[ignore = "requires RCI_CHECKPOINT_15M_F16 or /tmp/stories15M-f16.gguf"]
+fn stories15m_f16_matches_reference() {
+    let path = checkpoint_path("RCI_CHECKPOINT_15M_F16", "/tmp/stories15M-f16.gguf");
+    run_cases(&path, 6, 288, &STORIES15M_CASES);
+}
+
+#[test]
+#[ignore = "requires RCI_CHECKPOINT_15M_BF16 or /tmp/stories15M-bf16.gguf"]
+fn stories15m_bf16_matches_reference() {
+    // The longer prompt has a near-tie that BF16 accumulation order can flip
+    // relative to the reference, so only the stable BOS-only continuation is
+    // pinned here. The same file's F16/Q8_0/Q4_0 variants pin both cases.
+    let path = checkpoint_path("RCI_CHECKPOINT_15M_BF16", "/tmp/stories15M-bf16.gguf");
+    run_cases(&path, 6, 288, &STORIES15M_CASES[..1]);
+}

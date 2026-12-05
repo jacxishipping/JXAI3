@@ -1084,13 +1084,14 @@ attention files that predate explicit KV-head metadata. This unblocked the
 `stories15M.gguf` checkpoint, which omits the key.
 
 Ignored tests in `crates/rci-model/tests/checkpoint.rs` now cover
-`stories15M` FP32, Q8_0 and Q4_0 (six layers, 288-wide embeddings) with two
-greedy 16-token cases each. All three match the llama.cpp b13005 reference token
-sequences exactly; the Q8_0 and Q4_0 files exercise the real quantized packed
-path, and their logits differ from FP32 only by quantization arithmetic. This
-extends parity from one 260K checkpoint to a larger model and two quantized
-files; it still does not establish other model families, long contexts or
-performance.
+`stories15M` FP32, F16, BF16, Q8_0 and Q4_0 (six layers, 288-wide embeddings),
+including two greedy 16-token cases where the sequence is stable. The F16,
+Q8_0 and Q4_0 files match the llama.cpp b13005 reference token sequences exactly
+and exercise the real half-precision and quantized packed paths; BF16 is pinned
+only on the stable BOS-only case because its longer prompt contains a near-tie
+that accumulation order can flip. This extends parity from one 260K checkpoint
+to a larger model and several packed formats; it still does not establish other
+model families, long contexts or performance.
 
 ## Next work
 
