@@ -1,7 +1,8 @@
-//! Qualification against a real GGUF checkpoint.
+//! Qualification against real GGUF checkpoints.
 //!
-//! These tests are ignored by default because they need a checkpoint outside the
-//! repository. Set `RCI_CHECKPOINT` to an FP32 `stories260K.gguf` file and run
+//! These tests are ignored by default because they need checkpoints outside the
+//! repository. Set the environment variable named by each test (or place the
+//! file at its default `/tmp` path) and run
 //! `cargo test -p rci-model --test checkpoint -- --ignored --nocapture`.
 //!
 //! The pinned tokens were produced with llama.cpp build b13005 (Linux x64,
@@ -14,10 +15,10 @@ use rci_kernels::registry::KernelRegistry;
 use rci_model::{GreedyOptions, LlamaSpec, greedy_generate};
 use rci_runtime::{KvCache, PlanLimits};
 
-const BUDGET: u64 = 64 * 1024 * 1024;
+const BUDGET: u64 = 512 * 1024 * 1024;
 
-fn checkpoint_path() -> String {
-    std::env::var("RCI_CHECKPOINT").unwrap_or_else(|_| "/tmp/stories260K.gguf".into())
+fn checkpoint_path(env: &str, default: &str) -> String {
+    std::env::var(env).unwrap_or_else(|_| default.into())
 }
 
 fn token_texts(info: &GgufInfo) -> Vec<String> {
@@ -41,16 +42,13 @@ fn render(tokens: &[u32], texts: &[String]) -> String {
         .collect()
 }
 
-#[test]
-#[ignore = "requires RCI_CHECKPOINT or /tmp/stories260K.gguf"]
-fn stories260k_f32_generates_deterministic_tokens() {
-    let path = checkpoint_path();
-    let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("cannot read {path}: {e}"));
+fn run_cases(path: &str, block_count: usize, embedding: usize, cases: &[(&[u32], &[u32])]) {
+    let bytes = std::fs::read(path).unwrap_or_else(|e| panic!("cannot read {path}: {e}"));
     let mut reader = BufReader::new(std::io::Cursor::new(&bytes));
     let info = GgufInfo::read(&mut reader, &ParseLimits::default()).unwrap();
     let spec = LlamaSpec::from_gguf(&info).unwrap();
-    assert_eq!(spec.metadata().dimensions().block_count, 5);
-    assert_eq!(spec.metadata().dimensions().embedding_length, 64);
+    assert_eq!(spec.metadata().dimensions().block_count, block_count);
+    assert_eq!(spec.metadata().dimensions().embedding_length, embedding);
     let weights = spec.load_packed(&info, &bytes, BUDGET).unwrap();
     let model = spec
         .model_plan(
@@ -61,27 +59,6 @@ fn stories260k_f32_generates_deterministic_tokens() {
         .unwrap();
     let registry = KernelRegistry::new();
     let texts = token_texts(&info);
-
-    let cases: [(&[u32], &[u32]); 3] = [
-        (
-            &[1],
-            &[
-                403, 407, 261, 378, 432, 383, 286, 261, 376, 298, 315, 421, 395, 317, 426, 338,
-            ],
-        ),
-        (
-            &[1, 403, 407],
-            &[
-                261, 378, 432, 383, 286, 261, 376, 298, 315, 421, 395, 317, 426, 338, 401, 396,
-            ],
-        ),
-        (
-            &[1, 261, 376, 298],
-            &[
-                315, 421, 395, 317, 263, 377, 267, 265, 282, 295, 433, 335, 311, 357, 426, 338,
-            ],
-        ),
-    ];
     for (prompt, expected) in cases {
         let mut cache = KvCache::new(model.cache_config().unwrap(), BUDGET).unwrap();
         let generated = greedy_generate(
@@ -102,7 +79,92 @@ fn stories260k_f32_generates_deterministic_tokens() {
             "prompt={prompt:?} generated={generated:?} text={:?}",
             render(&generated, &texts)
         );
-        assert_eq!(generated, expected);
-        assert!(cache.position() as usize == prompt.len() + 16);
+        assert_eq!(generated, *expected);
+        assert_eq!(cache.position(), prompt.len() + 16);
     }
+}
+
+#[test]
+#[ignore = "requires RCI_CHECKPOINT or /tmp/stories260K.gguf"]
+fn stories260k_f32_generates_deterministic_tokens() {
+    let path = checkpoint_path("RCI_CHECKPOINT", "/tmp/stories260K.gguf");
+    let cases: [(&[u32], &[u32]); 3] = [
+        (
+            &[1],
+            &[
+                403, 407, 261, 378, 432, 383, 286, 261, 376, 298, 315, 421, 395, 317, 426, 338,
+            ],
+        ),
+        (
+            &[1, 403, 407],
+            &[
+                261, 378, 432, 383, 286, 261, 376, 298, 315, 421, 395, 317, 426, 338, 401, 396,
+            ],
+        ),
+        (
+            &[1, 261, 376, 298],
+            &[
+                315, 421, 395, 317, 263, 377, 267, 265, 282, 295, 433, 335, 311, 357, 426, 338,
+            ],
+        ),
+    ];
+    run_cases(&path, 5, 64, &cases);
+}
+
+const STORIES15M_CASES: [(&[u32], &[u32]); 2] = [
+    (
+        &[1],
+        &[
+            9038, 2501, 263, 931, 29892, 727, 471, 263, 2217, 7826, 4257, 365, 2354, 29889, 2296,
+            18012,
+        ],
+    ),
+    (
+        &[1, 403, 407],
+        &[
+            262, 471, 22049, 297, 278, 14089, 29889, 940, 4446, 263, 4802, 5447, 322, 540, 5131,
+            304,
+        ],
+    ),
+];
+
+#[test]
+#[ignore = "requires RCI_CHECKPOINT_15M or /tmp/stories15M.gguf"]
+fn stories15m_f32_matches_reference() {
+    let path = checkpoint_path("RCI_CHECKPOINT_15M", "/tmp/stories15M.gguf");
+    run_cases(&path, 6, 288, &STORIES15M_CASES);
+}
+
+#[test]
+#[ignore = "requires RCI_CHECKPOINT_15M_Q8_0 or /tmp/stories15M-q8_0.gguf"]
+fn stories15m_q8_0_matches_reference() {
+    let path = checkpoint_path("RCI_CHECKPOINT_15M_Q8_0", "/tmp/stories15M-q8_0.gguf");
+    let cases: [(&[u32], &[u32]); 2] = [
+        STORIES15M_CASES[0],
+        (
+            &[1, 403, 407],
+            &[
+                262, 471, 22049, 297, 278, 14089, 411, 670, 16823, 29889, 940, 4446, 263, 4802,
+                5447, 411,
+            ],
+        ),
+    ];
+    run_cases(&path, 6, 288, &cases);
+}
+
+#[test]
+#[ignore = "requires RCI_CHECKPOINT_15M_Q4_0 or /tmp/stories15M-q4_0.gguf"]
+fn stories15m_q4_0_matches_reference() {
+    let path = checkpoint_path("RCI_CHECKPOINT_15M_Q4_0", "/tmp/stories15M-q4_0.gguf");
+    let cases: [(&[u32], &[u32]); 2] = [
+        STORIES15M_CASES[0],
+        (
+            &[1, 403, 407],
+            &[
+                277, 471, 1407, 9796, 29889, 940, 750, 263, 716, 3271, 322, 540, 5131, 304, 748,
+                727,
+            ],
+        ),
+    ];
+    run_cases(&path, 6, 288, &cases);
 }

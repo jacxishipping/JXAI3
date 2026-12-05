@@ -1076,11 +1076,27 @@ This certifies one real checkpoint on the scalar execution path and exact
 greedy parity for the qualified prompts; it does not establish quality, other
 model families or performance.
 
+## M2 — Larger and quantized checkpoint parity
+
+`llama.attention.head_count_kv` is now optional in `LlamaSpec::from_gguf` and
+defaults to the query head count, matching the GGUF convention for multi-head
+attention files that predate explicit KV-head metadata. This unblocked the
+`stories15M.gguf` checkpoint, which omits the key.
+
+Ignored tests in `crates/rci-model/tests/checkpoint.rs` now cover
+`stories15M` FP32, Q8_0 and Q4_0 (six layers, 288-wide embeddings) with two
+greedy 16-token cases each. All three match the llama.cpp b13005 reference token
+sequences exactly; the Q8_0 and Q4_0 files exercise the real quantized packed
+path, and their logits differ from FP32 only by quantization arithmetic. This
+extends parity from one 260K checkpoint to a larger model and two quantized
+files; it still does not establish other model families, long contexts or
+performance.
+
 ## Next work
 
 Add in-graph dynamic batch resizing, multi-token graph variants and
 model-family normalization. Add automatic rotary-layout detection for
 checkpoint families where it is well-defined. Add a half-precision checkpoint
-fixture alongside the FP32 one. Extend reference parity to quantized checkpoints
-and larger models. SIMD and performance qualification
+fixture alongside the FP32 one. Extend reference parity to other model families,
+longer contexts and prefill-heavy shapes. SIMD and performance qualification
 remain pending. Broader isolated pool scaling remains qualification work.

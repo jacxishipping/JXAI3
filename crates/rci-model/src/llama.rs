@@ -226,13 +226,21 @@ impl LlamaSpec {
         if architecture != "llama" {
             return Err(LlamaError::UnsupportedArchitecture(architecture));
         }
+        let attention_heads = usize_value(&info.metadata, "llama.attention.head_count")?;
+        // Older GGUF files omit head_count_kv for multi-head attention; the
+        // GGUF convention is to default it to the query head count.
+        let kv_heads = match optional_u64(&info.metadata, "llama.attention.head_count_kv")? {
+            Some(value) => usize::try_from(value)
+                .map_err(|_| LlamaError::ValueOutOfRange("llama.attention.head_count_kv"))?,
+            None => attention_heads,
+        };
         let dimensions = DecoderDimensions {
             context_length: usize_value(&info.metadata, "llama.context_length")?,
             embedding_length: usize_value(&info.metadata, "llama.embedding_length")?,
             feed_forward_length: usize_value(&info.metadata, "llama.feed_forward_length")?,
             block_count: usize_value(&info.metadata, "llama.block_count")?,
-            attention_heads: usize_value(&info.metadata, "llama.attention.head_count")?,
-            kv_heads: usize_value(&info.metadata, "llama.attention.head_count_kv")?,
+            attention_heads,
+            kv_heads,
         };
         let vocabulary = vocabulary(&info.metadata)?;
         let metadata = ModelMetadata::new("llama", dimensions, vocabulary)?;
