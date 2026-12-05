@@ -128,28 +128,39 @@ fn packed_nodes_are_validated_at_construction() {
 }
 
 #[test]
-fn packed_f32_gemv_accepts_unaligned_columns() {
+fn packed_unquantized_gemv_accepts_unaligned_columns() {
     let plan = plan(3, PackedWeightShape { rows: 2, cols: 3 });
-    let mut bytes = Vec::new();
-    for value in [1f32, 2., 3., -1., 0.5, 4.] {
-        bytes.extend_from_slice(&value.to_le_bytes());
-    }
-    let matrix = QuantizedMatrix::new(QuantType::F32, 2, 3, &bytes).unwrap();
     let input =
         OwnedTensor::from_vec(TensorShape::new(&[3]).unwrap(), vec![2f32, -1., 0.5], 32).unwrap();
-    let execution = plan
-        .execute_with_packed(
-            std::slice::from_ref(&input),
-            &[],
-            std::slice::from_ref(&matrix),
-            &KernelRegistry::new(),
-        )
-        .unwrap();
-    assert_eq!(execution.output(0).unwrap().as_slice(), &[1.5, -0.5]);
-    assert_eq!(
-        execution.reports()[0].selected.id,
-        "scalar.f32.packed_matvec"
-    );
+    let f32_bytes: Vec<u8> = [1f32, 2., 3., -1., 0.5, 4.]
+        .iter()
+        .flat_map(|value| value.to_le_bytes())
+        .collect();
+    let f16_bytes: Vec<u8> = [0x3C00u16, 0x4000, 0x4200, 0xBC00, 0x3800, 0x4400]
+        .iter()
+        .flat_map(|bits| bits.to_le_bytes())
+        .collect();
+    let bf16_bytes: Vec<u8> = [0x3F80u16, 0x4000, 0x4040, 0xBF80, 0x3F00, 0x4080]
+        .iter()
+        .flat_map(|bits| bits.to_le_bytes())
+        .collect();
+    for (format, bytes, selected) in [
+        (QuantType::F32, f32_bytes, "scalar.f32.packed_matvec"),
+        (QuantType::F16, f16_bytes, "scalar.f16.packed_matvec"),
+        (QuantType::BF16, bf16_bytes, "scalar.bf16.packed_matvec"),
+    ] {
+        let matrix = QuantizedMatrix::new(format, 2, 3, &bytes).unwrap();
+        let execution = plan
+            .execute_with_packed(
+                std::slice::from_ref(&input),
+                &[],
+                std::slice::from_ref(&matrix),
+                &KernelRegistry::new(),
+            )
+            .unwrap();
+        assert_eq!(execution.output(0).unwrap().as_slice(), &[1.5, -0.5]);
+        assert_eq!(execution.reports()[0].selected.id, selected);
+    }
 }
 
 #[test]

@@ -39,10 +39,11 @@ caller passes the matching `QuantizedMatrix` views to
 decoded FP32 projections are never materialized.
 
 For every quantized format both `D` and `F` must be multiples of the 32-element
-block width, because each packed row is block encoded. The unquantized F32
-fallback uses a one-element block, so its row width is unrestricted and tensors
-such as a 172-wide `ffn_down` can execute without padding. Alignment is
-validated when the `QuantizedMatrix` is constructed and again by the kernel.
+block width, because each packed row is block encoded. The unquantized F32,
+F16 and BF16 fallbacks use one-element blocks, so their row width is
+unrestricted and tensors such as a 172-wide `ffn_down` can execute without
+padding. Alignment is validated when the `QuantizedMatrix` is constructed and
+again by the kernel.
 
 ## Input contract
 
@@ -236,8 +237,8 @@ evict blocks.
   automatic per-checkpoint layout detection is not supported. Attention scale
   remains explicit.
 - Packed projections for model execution, either quantized or an unquantized
-  F32 fallback for non-block-aligned rows; FP32 owning weights are a separate
-  loading result.
+  F32/F16/BF16 fallback for non-block-aligned rows; owning FP32 weights are a
+  separate loading result.
 - Greedy argmax plus seeded temperature, top-k and top-p sampling with
   repetition, frequency and presence penalties. Text generation uses a
   caller-supplied tokenizer, supports greedy or sampled decoding and text-level

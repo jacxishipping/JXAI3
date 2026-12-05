@@ -1047,18 +1047,19 @@ campaigns for both fuzz targets; native ARM CI remains pending. Automatic
 prefix detection, admission, eviction and continuous batching remain future
 work.
 
-## M2 — F32 packed fallback and real-checkpoint qualification
+## M2 — Unquantized packed fallback and real-checkpoint qualification
 
-Added `QuantType::F32` as an unquantized packed format with a one-element block.
-`row_bytes` now derives alignment from the format, so a F32 row accepts any
-column count and the same `QuantizedMatrix`, kernel registry and runtime plan
-path can carry FP32 tensors whose width is not a multiple of 32. The plan
+Added `QuantType::F32`, `QuantType::F16` and `QuantType::BF16` as unquantized
+packed formats with one-element blocks. `row_bytes` now derives alignment from
+the format, so these rows accept any column count and the same
+`QuantizedMatrix`, kernel registry and runtime plan path can carry half- or
+full-precision tensors whose width is not a multiple of 32. The plan
 constructor no longer rejects packed weights by 32-element alignment; the
 `QuantizedMatrix` constructor and kernel validation still enforce alignment for
-every quantized format. `packed_matrix` and `load_packed` accept F32 GGUF
-tensors, and the kernel registry dispatches them through
-`scalar.f32.packed_{dot,matvec,matmul,embedding}` with a reduction multiple of
-one.
+every quantized format. `packed_matrix` and `load_packed` accept F32, F16 and
+BF16 GGUF tensors, and the kernel registry dispatches them through
+`scalar.{f32,f16,bf16}.packed_{dot,matvec,matmul,embedding}` with a reduction
+multiple of one.
 
 This unblocks the real `ggml-org/models` `stories260K.gguf` checkpoint, whose
 `ffn_down` rows are 172 elements wide. An ignored integration test
@@ -1074,7 +1075,7 @@ not establish quality, llama.cpp parity, other model families or performance.
 
 Add in-graph dynamic batch resizing, multi-token graph variants and
 model-family normalization. Add automatic rotary-layout detection for
-checkpoint families where it is well-defined. Extend packed support to F16 and
-BF16 checkpoints. Compare greedy outputs against an independent llama.cpp
-reference for the qualified checkpoint. SIMD and performance qualification
+checkpoint families where it is well-defined. Add a half-precision checkpoint
+fixture alongside the FP32 one. Compare greedy outputs against an independent
+llama.cpp reference for the qualified checkpoint. SIMD and performance qualification
 remain pending. Broader isolated pool scaling remains qualification work.

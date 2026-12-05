@@ -109,6 +109,7 @@ fn expected_tensors_blocks(tied: bool, blocks: u64) -> Vec<(String, Vec<u64>)> {
 fn encoded_len(elements: u64, tensor_type: TensorType) -> u64 {
     match tensor_type {
         TensorType::F32 => elements * 4,
+        TensorType::F16 | TensorType::BF16 => elements * 2,
         TensorType::Q4_0 => elements / 32 * 18,
         TensorType::Q4_1 => elements / 32 * 20,
         TensorType::Q5_0 => elements / 32 * 22,
@@ -121,6 +122,9 @@ fn encoded_len(elements: u64, tensor_type: TensorType) -> u64 {
 fn push_payload(storage: &mut Vec<u8>, elements: u64, tensor_type: TensorType) {
     match tensor_type {
         TensorType::F32 => storage.resize(storage.len() + elements as usize * 4, 0),
+        TensorType::F16 | TensorType::BF16 => {
+            storage.resize(storage.len() + elements as usize * 2, 0);
+        }
         TensorType::Q4_0 => {
             for _ in 0..elements / 32 {
                 storage.extend_from_slice(&0x3C00u16.to_le_bytes());
@@ -409,21 +413,27 @@ fn packed_tied_output_reuses_the_token_matrix() {
 }
 
 #[test]
-fn packed_loader_accepts_f32_matrices_as_an_unaligned_fallback() {
-    let (info, storage) = fixture_types(false, TensorType::F32, TensorType::F32);
-    let spec = LlamaSpec::from_gguf(&info).unwrap();
-    let weights = spec.load_packed(&info, &storage, BUDGET).unwrap();
-    assert_eq!(weights.token_embedding().format(), QuantType::F32);
-    assert_eq!(
-        (
-            weights.token_embedding().rows(),
-            weights.token_embedding().cols()
-        ),
-        (64, 32)
-    );
-    let layer = weights.layer(0).unwrap();
-    assert_eq!(layer.ffn_down().format(), QuantType::F32);
-    assert_eq!((layer.ffn_down().rows(), layer.ffn_down().cols()), (32, 32));
+fn packed_loader_accepts_unquantized_matrices_as_a_fallback() {
+    for (tensor_type, format) in [
+        (TensorType::F32, QuantType::F32),
+        (TensorType::F16, QuantType::F16),
+        (TensorType::BF16, QuantType::BF16),
+    ] {
+        let (info, storage) = fixture_types(false, tensor_type, TensorType::F32);
+        let spec = LlamaSpec::from_gguf(&info).unwrap();
+        let weights = spec.load_packed(&info, &storage, BUDGET).unwrap();
+        assert_eq!(weights.token_embedding().format(), format);
+        assert_eq!(
+            (
+                weights.token_embedding().rows(),
+                weights.token_embedding().cols()
+            ),
+            (64, 32)
+        );
+        let layer = weights.layer(0).unwrap();
+        assert_eq!(layer.ffn_down().format(), format);
+        assert_eq!((layer.ffn_down().rows(), layer.ffn_down().cols()), (32, 32));
+    }
 }
 
 #[test]

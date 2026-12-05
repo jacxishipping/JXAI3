@@ -207,6 +207,8 @@ impl Request<'_, '_> {
             | Self::QuantizedMatmul { format, .. }
             | Self::QuantizedEmbedding { format, .. } => Some(match format {
                 crate::QuantType::F32 => Precision::F32,
+                crate::QuantType::F16 => Precision::F16,
+                crate::QuantType::BF16 => Precision::BF16,
                 crate::QuantType::Q4_0 => Precision::Q4_0,
                 crate::QuantType::Q4_1 => Precision::Q4_1,
                 crate::QuantType::Q5_0 => Precision::Q5_0,
@@ -551,6 +553,8 @@ pub enum LayoutSupport {
 pub enum Precision {
     F32,
     F64,
+    F16,
+    BF16,
     Q4_0,
     Q4_1,
     Q5_0,
@@ -723,6 +727,46 @@ impl KernelRegistry {
                 Precision::F32,
                 "scalar.f32.packed_embedding",
             ),
+            (
+                Operation::QuantizedDot,
+                Precision::F16,
+                "scalar.f16.packed_dot",
+            ),
+            (
+                Operation::QuantizedMatvec,
+                Precision::F16,
+                "scalar.f16.packed_matvec",
+            ),
+            (
+                Operation::QuantizedMatmul,
+                Precision::F16,
+                "scalar.f16.packed_matmul",
+            ),
+            (
+                Operation::QuantizedEmbedding,
+                Precision::F16,
+                "scalar.f16.packed_embedding",
+            ),
+            (
+                Operation::QuantizedDot,
+                Precision::BF16,
+                "scalar.bf16.packed_dot",
+            ),
+            (
+                Operation::QuantizedMatvec,
+                Precision::BF16,
+                "scalar.bf16.packed_matvec",
+            ),
+            (
+                Operation::QuantizedMatmul,
+                Precision::BF16,
+                "scalar.bf16.packed_matmul",
+            ),
+            (
+                Operation::QuantizedEmbedding,
+                Precision::BF16,
+                "scalar.bf16.packed_embedding",
+            ),
             (Operation::QuantizedDot, Precision::Q4_0, "scalar.q4_0.dot"),
             (Operation::QuantizedDot, Precision::Q8_0, "scalar.q8_0.dot"),
             (
@@ -815,7 +859,10 @@ impl KernelRegistry {
                     required_features: &[],
                     layouts: LayoutSupport::Contiguous,
                     alignment: 1,
-                    reduction_multiple: if dtype == Precision::F32 {
+                    reduction_multiple: if matches!(
+                        dtype,
+                        Precision::F32 | Precision::F16 | Precision::BF16
+                    ) {
                         1
                     } else {
                         rci_quant::QK

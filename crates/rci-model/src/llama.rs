@@ -1224,8 +1224,8 @@ impl LlamaSpec {
     /// Borrow every quantized projection from `storage` and decode only the
     /// rank-one normalization vectors. `max_scalar_bytes` bounds retained FP32
     /// numerator storage; packed matrices add no allocation. Matrices may be
-    /// F32 (accepted as an unquantized fallback, including non-block-aligned
-    /// row widths) or Q4_0/Q4_1/Q5_0/Q5_1/Q8_0.
+    /// F32, F16 or BF16 (accepted as unquantized fallbacks, including
+    /// non-block-aligned row widths) or Q4_0/Q4_1/Q5_0/Q5_1/Q8_0.
     pub fn load_packed<'a>(
         &self,
         info: &GgufInfo,

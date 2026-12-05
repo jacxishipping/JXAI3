@@ -1,10 +1,10 @@
 //! Explicit GGUF quantization block formats and scalar decoders.
 //!
 //! This crate owns the byte-level contracts for the block formats used by GGUF
-//! files. The packed formats use 32-element blocks; an additional unquantized
-//! [`QuantType::F32`] format stores one little-endian `f32` per element so that
-//! tensors whose row width is not block-aligned can still travel through the
-//! same packed-matrix path. Q4_0 stores an IEEE
+//! files. The packed formats use 32-element blocks; additional unquantized
+//! [`QuantType::F32`], [`QuantType::F16`] and [`QuantType::BF16`] formats store
+//! one element per block so that tensors whose row width is not block-aligned
+//! can still travel through the same packed-matrix path. Q4_0 stores an IEEE
 //! binary16 scale then 16 packed bytes (low nibbles are elements 0..16, high
 //! nibbles are elements 16..32, offset by -8). Q4_1 adds a binary16 minimum and
 //! scales raw nibbles without an offset. Q5_0/Q5_1 add four high-bit bytes to
@@ -28,8 +28,12 @@ pub const Q8_0_BLOCK_BYTES: usize = 2 + QK;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QuantType {
-    /// Unquantized little-endian FP32, one element per four-byte block.
+    /// Unquantized little-endian IEEE 754 binary32, one element per block.
     F32,
+    /// Unquantized little-endian IEEE 754 binary16, one element per block.
+    F16,
+    /// Unquantized little-endian bfloat16, one element per block.
+    BF16,
     Q4_0,
     Q4_1,
     Q5_0,
@@ -38,23 +42,28 @@ pub enum QuantType {
 }
 
 impl QuantType {
-    /// Elements per encoded block. This is one for [`QuantType::F32`] and
+    /// Elements per encoded block. This is one for the unquantized formats and
     /// [`QK`] for every quantized format.
     pub const fn block_elements(self) -> usize {
         match self {
-            Self::F32 => 1,
+            Self::F32 | Self::F16 | Self::BF16 => 1,
             Self::Q4_0 | Self::Q4_1 | Self::Q5_0 | Self::Q5_1 | Self::Q8_0 => QK,
         }
     }
     pub const fn block_bytes(self) -> usize {
         match self {
             Self::F32 => 4,
+            Self::F16 | Self::BF16 => 2,
             Self::Q4_0 => Q4_0_BLOCK_BYTES,
             Self::Q4_1 => Q4_1_BLOCK_BYTES,
             Self::Q5_0 => Q5_0_BLOCK_BYTES,
             Self::Q5_1 => Q5_1_BLOCK_BYTES,
             Self::Q8_0 => Q8_0_BLOCK_BYTES,
         }
+    }
+    /// Whether this format stores one unquantized element per block.
+    const fn is_unquantized(self) -> bool {
+        matches!(self, Self::F32 | Self::F16 | Self::BF16)
     }
 }
 
@@ -276,12 +285,23 @@ fn decode_block(format: QuantType, block: &[u8]) -> Result<[f32; QK], QuantError
         QuantType::Q5_0 => decode_q5_0_block(block),
         QuantType::Q5_1 => decode_q5_1_block(block),
         QuantType::Q8_0 => decode_q8_0_block(block),
-        QuantType::F32 => unreachable!("F32 has one element per block and is decoded separately"),
+        QuantType::F32 | QuantType::F16 | QuantType::BF16 => {
+            unreachable!(
+                "unquantized formats have one element per block and are decoded separately"
+            )
+        }
     }
 }
 
-fn f32_at(bytes: &[u8]) -> f32 {
-    f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+fn unquantized_at(format: QuantType, bytes: &[u8]) -> f32 {
+    match format {
+        QuantType::F32 => f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
+        QuantType::F16 => f16_bits_to_f32(u16::from_le_bytes([bytes[0], bytes[1]])),
+        QuantType::BF16 => {
+            f32::from_bits(u32::from(u16::from_le_bytes([bytes[0], bytes[1]])) << 16)
+        }
+        _ => unreachable!("only unquantized formats use this decoder"),
+    }
 }
 
 /// Decode a packed row into `out`. The row must describe exactly `out.len()`
@@ -297,9 +317,9 @@ pub fn dequantize(format: QuantType, row: &[u8], out: &mut [f32]) -> Result<(), 
             actual: out.len(),
         });
     }
-    if format == QuantType::F32 {
-        for (value, chunk) in out.iter_mut().zip(row.chunks_exact(4)) {
-            *value = f32_at(chunk);
+    if format.is_unquantized() {
+        for (value, chunk) in out.iter_mut().zip(row.chunks_exact(format.block_bytes())) {
+            *value = unquantized_at(format, chunk);
         }
         return Ok(());
     }
@@ -326,9 +346,9 @@ pub fn dot(format: QuantType, row: &[u8], x: &[f32]) -> Result<f32, QuantError> 
         });
     }
     let mut sum = 0f64;
-    if format == QuantType::F32 {
-        for (chunk, &input) in row.chunks_exact(4).zip(x) {
-            sum += f64::from(f32_at(chunk)) * f64::from(input);
+    if format.is_unquantized() {
+        for (chunk, &input) in row.chunks_exact(format.block_bytes()).zip(x) {
+            sum += f64::from(unquantized_at(format, chunk)) * f64::from(input);
         }
         return Ok(sum as f32);
     }
@@ -438,15 +458,15 @@ pub fn matmul(
         return Ok(());
     }
     let mut sums = vec![0f64; tokens];
-    if format == QuantType::F32 {
+    if format.is_unquantized() {
         for row in 0..rows {
             sums.fill(0.);
             let start = row
                 .checked_mul(row_bytes)
                 .ok_or(QuantError::ArithmeticOverflow)?;
             let packed = &matrix[start..start + row_bytes];
-            for (column, chunk) in packed.chunks_exact(4).enumerate() {
-                let value = f64::from(f32_at(chunk));
+            for (column, chunk) in packed.chunks_exact(format.block_bytes()).enumerate() {
+                let value = f64::from(unquantized_at(format, chunk));
                 for (token, sum) in sums.iter_mut().enumerate() {
                     let index = token
                         .checked_mul(cols)
@@ -499,6 +519,12 @@ pub fn matmul(
 pub fn dot_f32(row: &[u8], x: &[f32]) -> Result<f32, QuantError> {
     dot(QuantType::F32, row, x)
 }
+pub fn dot_f16(row: &[u8], x: &[f32]) -> Result<f32, QuantError> {
+    dot(QuantType::F16, row, x)
+}
+pub fn dot_bf16(row: &[u8], x: &[f32]) -> Result<f32, QuantError> {
+    dot(QuantType::BF16, row, x)
+}
 pub fn dot_q4_0(row: &[u8], x: &[f32]) -> Result<f32, QuantError> {
     dot(QuantType::Q4_0, row, x)
 }
@@ -522,6 +548,24 @@ pub fn matvec_f32(
     out: &mut [f32],
 ) -> Result<(), QuantError> {
     matvec(QuantType::F32, matrix, rows, cols, x, out)
+}
+pub fn matvec_f16(
+    matrix: &[u8],
+    rows: usize,
+    cols: usize,
+    x: &[f32],
+    out: &mut [f32],
+) -> Result<(), QuantError> {
+    matvec(QuantType::F16, matrix, rows, cols, x, out)
+}
+pub fn matvec_bf16(
+    matrix: &[u8],
+    rows: usize,
+    cols: usize,
+    x: &[f32],
+    out: &mut [f32],
+) -> Result<(), QuantError> {
+    matvec(QuantType::BF16, matrix, rows, cols, x, out)
 }
 pub fn matvec_q4_0(
     matrix: &[u8],
@@ -578,6 +622,26 @@ pub fn matmul_f32(
     out: &mut [f32],
 ) -> Result<(), QuantError> {
     matmul(QuantType::F32, matrix, rows, cols, x, tokens, out)
+}
+pub fn matmul_f16(
+    matrix: &[u8],
+    rows: usize,
+    cols: usize,
+    x: &[f32],
+    tokens: usize,
+    out: &mut [f32],
+) -> Result<(), QuantError> {
+    matmul(QuantType::F16, matrix, rows, cols, x, tokens, out)
+}
+pub fn matmul_bf16(
+    matrix: &[u8],
+    rows: usize,
+    cols: usize,
+    x: &[f32],
+    tokens: usize,
+    out: &mut [f32],
+) -> Result<(), QuantError> {
+    matmul(QuantType::BF16, matrix, rows, cols, x, tokens, out)
 }
 pub fn matmul_q4_0(
     matrix: &[u8],

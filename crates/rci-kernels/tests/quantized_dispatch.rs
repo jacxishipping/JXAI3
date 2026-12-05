@@ -97,6 +97,40 @@ fn f32_dot_accepts_rows_that_are_not_quantization_aligned() {
 }
 
 #[test]
+fn half_precision_packed_dot_selects_its_format_candidate() {
+    let registry = KernelRegistry::new();
+    let x = vec![2f32, 4., -1.];
+    let input = TensorView::new(&x, metadata(3)).unwrap();
+    for (format, bits, selected, precision) in [
+        (
+            QuantType::F16,
+            [0x3E00u16, 0xC000, 0x3800],
+            "scalar.f16.packed_dot",
+            Precision::F16,
+        ),
+        (
+            QuantType::BF16,
+            [0x3FC0u16, 0xC000, 0x3F00],
+            "scalar.bf16.packed_dot",
+            Precision::BF16,
+        ),
+    ] {
+        let row: Vec<u8> = bits.iter().flat_map(|bits| bits.to_le_bytes()).collect();
+        let result = registry
+            .run(Request::QuantizedDot {
+                format,
+                row: &row,
+                x: &input,
+            })
+            .unwrap();
+        assert_eq!(result.scalar_value, Some(-5.5));
+        assert_eq!(result.report.selected.id, selected);
+        assert_eq!(result.report.selected.dtype, precision);
+        assert_eq!(result.report.selected.reduction_multiple, 1);
+    }
+}
+
+#[test]
 fn q4_0_matvec_writes_each_row_without_crossing_formats() {
     let registry = KernelRegistry::new();
     let mut matrix = q4_row(0x3C00, 0x99);

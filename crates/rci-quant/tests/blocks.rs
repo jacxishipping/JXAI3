@@ -491,3 +491,34 @@ fn quantized_f32_matrix(
 ) -> Result<rci_quant::QuantizedMatrix<'_>, QuantError> {
     rci_quant::QuantizedMatrix::new(QuantType::F32, rows, cols, bytes)
 }
+
+#[test]
+fn unquantized_half_formats_decode_and_multiply_unaligned_rows() {
+    let f16_bits = [0x3C00u16, 0xC000, 0x3E00, 0xB800, 0x4000, 0x3400];
+    let bf16_bits = [0x3F80u16, 0xC000, 0x3FC0, 0xBF00, 0x4000, 0x3E80];
+    let values = [1f32, -2., 1.5, -0.5, 2., 0.25];
+    let x = [2f32, 4., -1.];
+    let expected = [-7.5f32, 6.75];
+
+    for (format, bits) in [
+        (QuantType::F16, f16_bits.as_slice()),
+        (QuantType::BF16, bf16_bits.as_slice()),
+    ] {
+        let bytes: Vec<u8> = bits.iter().flat_map(|bits| bits.to_le_bytes()).collect();
+        assert_eq!(row_bytes(format, 3).unwrap(), 6);
+
+        let mut decoded = [0f32; 6];
+        dequantize(format, &bytes, &mut decoded).unwrap();
+        assert_eq!(decoded, values);
+
+        let mut out = [0f32; 2];
+        matvec(format, &bytes, 2, 3, &x, &mut out).unwrap();
+        assert_eq!(out, expected);
+
+        let token_input: Vec<f32> = x.iter().chain(x.iter()).copied().collect();
+        let mut tokens = [0f32; 4];
+        matmul(format, &bytes, 2, 3, &token_input, 2, &mut tokens).unwrap();
+        assert_eq!(tokens, [expected[0], expected[1], expected[0], expected[1]]);
+        assert!(rci_quant::QuantizedMatrix::new(format, 2, 3, &bytes).is_ok());
+    }
+}
