@@ -1060,7 +1060,8 @@ constructor no longer rejects packed weights by 32-element alignment; the
 every quantized format. `packed_matrix` and `load_packed` accept F32, F16 and
 BF16 GGUF tensors, and the kernel registry dispatches them through
 `scalar.{f32,f16,bf16}.packed_{dot,matvec,matmul,embedding}` with a reduction
-multiple of one.
+multiple of one. F16 and BF16 variants of `stories260K` also match the
+llama.cpp reference, so the unaligned 172-wide fallback is covered beyond FP32.
 
 This unblocks the real `ggml-org/models` `stories260K.gguf` checkpoint, whose
 `ffn_down` rows are 172 elements wide. An ignored integration test

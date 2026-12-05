@@ -84,31 +84,46 @@ fn run_cases(path: &str, block_count: usize, embedding: usize, cases: &[(&[u32],
     }
 }
 
+const STORIES260K_CASES: [(&[u32], &[u32]); 3] = [
+    (
+        &[1],
+        &[
+            403, 407, 261, 378, 432, 383, 286, 261, 376, 298, 315, 421, 395, 317, 426, 338,
+        ],
+    ),
+    (
+        &[1, 403, 407],
+        &[
+            261, 378, 432, 383, 286, 261, 376, 298, 315, 421, 395, 317, 426, 338, 401, 396,
+        ],
+    ),
+    (
+        &[1, 261, 376, 298],
+        &[
+            315, 421, 395, 317, 263, 377, 267, 265, 282, 295, 433, 335, 311, 357, 426, 338,
+        ],
+    ),
+];
+
 #[test]
 #[ignore = "requires RCI_CHECKPOINT or /tmp/stories260K.gguf"]
 fn stories260k_f32_generates_deterministic_tokens() {
     let path = checkpoint_path("RCI_CHECKPOINT", "/tmp/stories260K.gguf");
-    let cases: [(&[u32], &[u32]); 3] = [
-        (
-            &[1],
-            &[
-                403, 407, 261, 378, 432, 383, 286, 261, 376, 298, 315, 421, 395, 317, 426, 338,
-            ],
-        ),
-        (
-            &[1, 403, 407],
-            &[
-                261, 378, 432, 383, 286, 261, 376, 298, 315, 421, 395, 317, 426, 338, 401, 396,
-            ],
-        ),
-        (
-            &[1, 261, 376, 298],
-            &[
-                315, 421, 395, 317, 263, 377, 267, 265, 282, 295, 433, 335, 311, 357, 426, 338,
-            ],
-        ),
-    ];
-    run_cases(&path, 5, 64, &cases);
+    run_cases(&path, 5, 64, &STORIES260K_CASES);
+}
+
+#[test]
+#[ignore = "requires RCI_CHECKPOINT_260K_F16 or /tmp/stories260K-f16.gguf"]
+fn stories260k_f16_matches_reference() {
+    let path = checkpoint_path("RCI_CHECKPOINT_260K_F16", "/tmp/stories260K-f16.gguf");
+    run_cases(&path, 5, 64, &STORIES260K_CASES);
+}
+
+#[test]
+#[ignore = "requires RCI_CHECKPOINT_260K_BF16 or /tmp/stories260K-bf16.gguf"]
+fn stories260k_bf16_matches_reference() {
+    let path = checkpoint_path("RCI_CHECKPOINT_260K_BF16", "/tmp/stories260K-bf16.gguf");
+    run_cases(&path, 5, 64, &STORIES260K_CASES);
 }
 
 const STORIES15M_CASES: [(&[u32], &[u32]); 2] = [
