@@ -8,19 +8,21 @@
 mod generate;
 mod llama;
 mod plan;
+mod schedule;
 mod text;
 mod weights;
 pub use generate::{
-    BatchPrefillError, BatchPrefillOptions, GenerationError, GreedyOptions, LlamaDecoder,
-    PenaltyOptions, Sampler, SamplingOptions, greedy_decode, greedy_generate,
+    BatchPrefillError, BatchPrefillOptions, GenerationError, GreedyOptions, LlamaBatchPlanCache,
+    LlamaDecoder, PenaltyOptions, Sampler, SamplingOptions, greedy_decode, greedy_generate,
     greedy_generate_batched, greedy_token, prefill, prefill_batch, sample_decode, sample_generate,
     sample_generate_batched, stop_reached,
 };
 pub use llama::{
-    GgufTokenizerMetadata, LlamaError, LlamaLayerWeights, LlamaRopeSpec, LlamaSpec, LlamaWeights,
-    PackedLlamaLayer, PackedLlamaWeights,
+    GgufTokenizerMetadata, LlamaError, LlamaLayerWeights, LlamaRopeScaling, LlamaRopeSpec,
+    LlamaSpec, LlamaWeights, PackedLlamaLayer, PackedLlamaWeights,
 };
 pub use plan::{LlamaBatchPlan, LlamaFfnPlan, LlamaLayerError, LlamaLayerPlan, LlamaModelPlan};
+pub use schedule::{MultiSequenceScheduler, SequenceCacheKind, SequenceOptions, SequenceSelection};
 pub use text::{GeneratedText, TextGenerationError, TextOptions, generate_text};
 pub use weights::{WeightError, decode_tensor, packed_matrix};
 

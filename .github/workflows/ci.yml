@@ -28,3 +28,38 @@ jobs:
       - run: cargo doc --workspace --no-deps --locked
         env:
           RUSTDOCFLAGS: -D warnings
+
+  miri:
+    name: Miri
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install nightly --profile minimal --component miri
+      - run: cargo +nightly miri setup
+      - run: cargo +nightly miri test -p rci-attention -p rci-tensor -p rci-quant --tests --locked -- --skip f16_conversion_handles_special_and_subnormal_values
+        env:
+          MIRIFLAGS: -Zmiri-strict-provenance -Zmiri-disable-isolation
+          PROPTEST_CASES: "8"
+
+  sanitizer:
+    name: AddressSanitizer
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install nightly --profile minimal
+      - run: cargo +nightly test -p rci-attention -p rci-tensor -p rci-quant --tests --target x86_64-unknown-linux-gnu --locked
+        env:
+          RUSTFLAGS: -Zsanitizer=address
+          PROPTEST_CASES: "32"
+
+  fuzz:
+    name: Fuzz smoke
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install nightly --profile minimal
+      - run: cargo +nightly install cargo-fuzz --locked
+      - run: cargo +nightly fuzz run gguf_directory -- -runs=10000
+        working-directory: fuzz
+      - run: cargo +nightly fuzz run quant_blocks -- -runs=10000
+        working-directory: fuzz

@@ -1,20 +1,25 @@
 use std::collections::BTreeMap;
+use std::num::NonZeroUsize;
 
 use rci_gguf::{GgufInfo, MetadataValue, TensorInfo, TensorType};
 use rci_kernels::registry::{KernelRegistry, Precision};
 use rci_model::{
-    BatchPrefillError, BatchPrefillOptions, GenerationError, GreedyOptions, LlamaDecoder,
-    LlamaError, LlamaLayerError, LlamaSpec, PenaltyOptions, Sampler, SamplingOptions,
-    TextGenerationError, TextOptions, WeightError, generate_text, greedy_decode, greedy_generate,
-    greedy_generate_batched, prefill, prefill_batch, sample_decode, sample_generate,
-    sample_generate_batched,
+    BatchPrefillError, BatchPrefillOptions, GenerationError, GreedyOptions, LlamaBatchPlanCache,
+    LlamaDecoder, LlamaError, LlamaLayerError, LlamaRopeScaling, LlamaSpec, MultiSequenceScheduler,
+    PenaltyOptions, Sampler, SamplingOptions, SequenceCacheKind, SequenceOptions,
+    SequenceSelection, TextGenerationError, TextOptions, WeightError, generate_text, greedy_decode,
+    greedy_generate, greedy_generate_batched, prefill, prefill_batch, sample_decode,
+    sample_generate, sample_generate_batched,
 };
 use rci_quant::QuantType;
-use rci_runtime::{KvCache, KvCacheConfig, PlanLimits, RopeConfig, RopeLayout, TokenInput};
+use rci_runtime::{
+    KvCache, KvCacheConfig, PagedKvCache, PagedKvCacheConfig, PlanLimits, RopeConfig, RopeLayout,
+    TokenInput,
+};
 use rci_tensor::{OwnedTensor, TensorError, TensorShape};
 use rci_tokenizer::{
-    ByteTokenizer, DecodeOptions, EncodeOptions, SpecialTokens, TokenId, Tokenizer, TokenizerError,
-    Vocabulary,
+    ByteLevelPreTokenizer, ByteTokenizer, DecodeOptions, EncodeOptions, SpecialTokens, TokenId,
+    Tokenizer, TokenizerError, Vocabulary,
 };
 
 const EMBEDDING: u64 = 32;
@@ -105,6 +110,9 @@ fn encoded_len(elements: u64, tensor_type: TensorType) -> u64 {
     match tensor_type {
         TensorType::F32 => elements * 4,
         TensorType::Q4_0 => elements / 32 * 18,
+        TensorType::Q4_1 => elements / 32 * 20,
+        TensorType::Q5_0 => elements / 32 * 22,
+        TensorType::Q5_1 => elements / 32 * 24,
         TensorType::Q8_0 => elements / 32 * 34,
         other => panic!("fixture does not encode {other:?}"),
     }
@@ -117,6 +125,28 @@ fn push_payload(storage: &mut Vec<u8>, elements: u64, tensor_type: TensorType) {
             for _ in 0..elements / 32 {
                 storage.extend_from_slice(&0x3C00u16.to_le_bytes());
                 storage.extend_from_slice(&[0x88; 16]);
+            }
+        }
+        TensorType::Q4_1 => {
+            for _ in 0..elements / 32 {
+                storage.extend_from_slice(&0x3C00u16.to_le_bytes());
+                storage.extend_from_slice(&0u16.to_le_bytes());
+                storage.extend_from_slice(&[0u8; 16]);
+            }
+        }
+        TensorType::Q5_0 => {
+            for _ in 0..elements / 32 {
+                storage.extend_from_slice(&0x3C00u16.to_le_bytes());
+                storage.extend_from_slice(&u32::MAX.to_le_bytes());
+                storage.extend_from_slice(&[0u8; 16]);
+            }
+        }
+        TensorType::Q5_1 => {
+            for _ in 0..elements / 32 {
+                storage.extend_from_slice(&0x3C00u16.to_le_bytes());
+                storage.extend_from_slice(&0u16.to_le_bytes());
+                storage.extend_from_slice(&0u32.to_le_bytes());
+                storage.extend_from_slice(&[0u8; 16]);
             }
         }
         TensorType::Q8_0 => {
@@ -263,6 +293,30 @@ fn quantized_tensors_decode_to_fp32_storage() {
 }
 
 #[test]
+fn all_quantized_formats_decode_to_fp32_storage() {
+    for tensor_type in [TensorType::Q4_1, TensorType::Q5_0, TensorType::Q5_1] {
+        let (info, storage) = fixture(false, tensor_type);
+        let weights = LlamaSpec::from_gguf(&info)
+            .unwrap()
+            .load_weights(&info, &storage, BUDGET)
+            .unwrap();
+        assert_eq!(
+            weights.token_embedding().metadata().shape().dimensions(),
+            &[VOCABULARY as usize, EMBEDDING as usize]
+        );
+        assert!(
+            weights
+                .token_embedding()
+                .as_slice()
+                .iter()
+                .all(|value| *value == 0.0),
+            "{tensor_type:?}"
+        );
+        assert!(weights.retained_bytes() >= EXPECTED_ELEMENTS * 4);
+    }
+}
+
+#[test]
 fn aggregate_budget_stops_eager_loading() {
     let (info, storage) = fixture(false, TensorType::F32);
     let spec = LlamaSpec::from_gguf(&info).unwrap();
@@ -292,6 +346,9 @@ fn loader_revalidates_declared_byte_lengths() {
 fn packed_weights_borrow_quantized_matrices_and_decode_norms() {
     for (tensor_type, format) in [
         (TensorType::Q4_0, QuantType::Q4_0),
+        (TensorType::Q4_1, QuantType::Q4_1),
+        (TensorType::Q5_0, QuantType::Q5_0),
+        (TensorType::Q5_1, QuantType::Q5_1),
         (TensorType::Q8_0, QuantType::Q8_0),
     ] {
         let (info, storage) = fixture_types(false, tensor_type, TensorType::F32);
@@ -381,6 +438,9 @@ fn packed_loader_bounds_only_decoded_scalars() {
 fn packed_ffn_plan_dispatches_model_derived_projection_shapes() {
     for (tensor_type, kernel, precision) in [
         (TensorType::Q4_0, "scalar.q4_0.matvec", Precision::Q4_0),
+        (TensorType::Q4_1, "scalar.q4_1.matvec", Precision::Q4_1),
+        (TensorType::Q5_0, "scalar.q5_0.matvec", Precision::Q5_0),
+        (TensorType::Q5_1, "scalar.q5_1.matvec", Precision::Q5_1),
         (TensorType::Q8_0, "scalar.q8_0.matvec", Precision::Q8_0),
     ] {
         let (info, storage) = fixture_types(false, tensor_type, TensorType::F32);
@@ -450,6 +510,9 @@ fn packed_ffn_plan_dispatches_model_derived_projection_shapes() {
 fn packed_layer_plan_runs_two_cached_steps() {
     for (tensor_type, kernel) in [
         (TensorType::Q4_0, "scalar.q4_0.matvec"),
+        (TensorType::Q4_1, "scalar.q4_1.matvec"),
+        (TensorType::Q5_0, "scalar.q5_0.matvec"),
+        (TensorType::Q5_1, "scalar.q5_1.matvec"),
         (TensorType::Q8_0, "scalar.q8_0.matvec"),
     ] {
         let (info, storage) = fixture_types(false, tensor_type, TensorType::F32);
@@ -656,6 +719,63 @@ fn packed_model_plan_produces_logits_over_two_cached_tokens() {
 }
 
 #[test]
+fn paged_cache_matches_flat_cache_for_prefill_and_decode() {
+    let (info, storage) = fixture_types(true, TensorType::Q4_0, TensorType::F32);
+    let spec = LlamaSpec::from_gguf(&info).unwrap();
+    let weights = spec.load_packed(&info, &storage, BUDGET).unwrap();
+    let model = spec
+        .model_plan(
+            spec.rope_config().unwrap(),
+            1. / (spec.metadata().head_dimension() as f32).sqrt(),
+            PlanLimits::default(),
+        )
+        .unwrap();
+    let registry = KernelRegistry::new();
+    let config = model.cache_config().unwrap();
+    let prompt = [3, 4, 5, 6];
+
+    let mut flat = KvCache::new(config, BUDGET).unwrap();
+    let flat_logits = prefill(&model, &weights, &mut flat, &registry, &prompt, BUDGET)
+        .unwrap()
+        .unwrap();
+
+    let paged_config = PagedKvCacheConfig::new(
+        config.max_context(),
+        2,
+        config.kv_heads(),
+        config.head_dim(),
+        config.layers(),
+    )
+    .unwrap();
+    let mut paged = PagedKvCache::new(paged_config, BUDGET).unwrap();
+    let paged_logits = prefill(&model, &weights, &mut paged, &registry, &prompt, BUDGET)
+        .unwrap()
+        .unwrap();
+    assert_eq!(paged.position(), prompt.len());
+    assert_eq!(paged.allocated_blocks(), 2);
+    assert_eq!(paged_logits, flat_logits);
+
+    let options = GreedyOptions {
+        max_steps: 3,
+        stop: None,
+        stop_sequences: &[],
+        max_bytes: BUDGET,
+    };
+    let flat_tokens = greedy_decode(&model, &weights, &mut flat, &registry, 0, options).unwrap();
+    let paged_tokens = greedy_decode(&model, &weights, &mut paged, &registry, 0, options).unwrap();
+    assert_eq!(paged_tokens, flat_tokens);
+    assert_eq!(paged.position(), flat.position());
+
+    paged.rewind(prompt.len()).unwrap();
+    assert_eq!(paged.position(), prompt.len());
+    assert_eq!(paged.allocated_blocks(), 2);
+    let rerun = prefill(&model, &weights, &mut paged, &registry, &prompt, BUDGET)
+        .unwrap()
+        .unwrap();
+    assert_eq!(rerun, flat_logits);
+}
+
+#[test]
 fn greedy_decode_advances_the_model_cache_and_honors_stop() {
     for (tied, tensor_type) in [(true, TensorType::Q4_0), (false, TensorType::Q8_0)] {
         let (info, storage) = fixture_types(tied, tensor_type, TensorType::F32);
@@ -808,7 +928,44 @@ fn rope_metadata_defaults_and_linear_scaling_are_validated() {
     );
     assert!(matches!(
         LlamaSpec::from_gguf(&info),
-        Err(LlamaError::UnsupportedRopeScaling(kind)) if kind == "yarn"
+        Err(LlamaError::InvalidRopeMetadata(_))
+    ));
+    info.metadata.insert(
+        "llama.rope.scaling.original_context_length".into(),
+        MetadataValue::U32(64),
+    );
+    let spec = LlamaSpec::from_gguf(&info).unwrap();
+    assert!(matches!(
+        spec.rope_spec().scaling(),
+        LlamaRopeScaling::Yarn {
+            original_context: 64,
+            ..
+        }
+    ));
+    let yarn = spec.rope_config().unwrap();
+    assert_eq!(yarn.frequency_scales().len(), 4);
+    assert!(yarn.amplitude() > 1.0);
+
+    info.metadata.insert(
+        "llama.rope.scaling.type".into(),
+        MetadataValue::String("dynamic_ntk".into()),
+    );
+    let spec = LlamaSpec::from_gguf(&info).unwrap();
+    assert!(matches!(
+        spec.rope_spec().scaling(),
+        LlamaRopeScaling::DynamicNtk {
+            original_context: 64
+        }
+    ));
+    assert!(spec.rope_config().unwrap().base() > 500_000.);
+
+    info.metadata.insert(
+        "llama.rope.scaling.type".into(),
+        MetadataValue::String("unknown".into()),
+    );
+    assert!(matches!(
+        LlamaSpec::from_gguf(&info),
+        Err(LlamaError::UnsupportedRopeScaling(kind)) if kind == "unknown"
     ));
 }
 
@@ -848,6 +1005,74 @@ fn reusable_decoder_matches_prefill_and_advances_cache() {
     .unwrap();
     assert_eq!(stepped, expected);
     assert_eq!(reference_cache.position(), 3);
+}
+
+#[test]
+fn decoder_generation_methods_reuse_state_and_match_free_functions() {
+    let (info, storage) = fixture_types(true, TensorType::Q4_0, TensorType::F32);
+    let spec = LlamaSpec::from_gguf(&info).unwrap();
+    let weights = spec.load_packed(&info, &storage, BUDGET).unwrap();
+    let model = spec
+        .model_plan(
+            spec.rope_config().unwrap(),
+            1. / (spec.metadata().head_dimension() as f32).sqrt(),
+            PlanLimits::default(),
+        )
+        .unwrap();
+    let registry = KernelRegistry::new();
+    let options = GreedyOptions {
+        max_steps: 3,
+        stop: None,
+        stop_sequences: &[],
+        max_bytes: BUDGET,
+    };
+
+    let mut reference_cache = KvCache::new(model.cache_config().unwrap(), BUDGET).unwrap();
+    let expected = greedy_generate(
+        &model,
+        &weights,
+        &mut reference_cache,
+        &registry,
+        &[3, 4, 5],
+        options,
+    )
+    .unwrap();
+
+    let mut cache = KvCache::new(model.cache_config().unwrap(), BUDGET).unwrap();
+    let mut decoder = LlamaDecoder::new(&model, &weights, &mut cache, &registry, BUDGET).unwrap();
+    decoder.prefill(&[3]).unwrap().unwrap();
+    let actual = decoder.greedy_generate(&[4, 5], options).unwrap();
+    assert_eq!(actual, expected);
+    assert_eq!(decoder.position(), reference_cache.position());
+    drop(decoder);
+
+    let sampling = SamplingOptions {
+        temperature: 1.,
+        top_k: Some(1),
+        top_p: None,
+        seed: 7,
+    };
+    let mut reference_sampler = Sampler::new(sampling).unwrap();
+    let mut reference_cache = KvCache::new(model.cache_config().unwrap(), BUDGET).unwrap();
+    let expected = sample_generate(
+        &model,
+        &weights,
+        &mut reference_cache,
+        &registry,
+        &[3, 4, 5],
+        options,
+        &mut reference_sampler,
+    )
+    .unwrap();
+
+    let mut cache = KvCache::new(model.cache_config().unwrap(), BUDGET).unwrap();
+    let mut decoder = LlamaDecoder::new(&model, &weights, &mut cache, &registry, BUDGET).unwrap();
+    let mut sampler = Sampler::new(sampling).unwrap();
+    let actual = decoder
+        .sample_generate(&[3, 4, 5], options, &mut sampler)
+        .unwrap();
+    assert_eq!(actual, expected);
+    assert_eq!(decoder.position(), reference_cache.position());
 }
 
 #[test]
@@ -1800,6 +2025,42 @@ fn llama_spec_builds_a_sentence_piece_tokenizer_from_preserved_arrays() {
 }
 
 #[test]
+fn llama_spec_builds_a_gpt2_tokenizer_with_explicit_chunking() {
+    let (mut info, _) = fixture(true, TensorType::F32);
+    info.metadata.insert(
+        "tokenizer.ggml.model".into(),
+        MetadataValue::String("gpt2".into()),
+    );
+    let spec = LlamaSpec::from_gguf(&info).unwrap();
+    assert!(matches!(
+        spec.gpt2_tokenizer(ByteLevelPreTokenizer::Gpt2),
+        Err(TokenizerError::MissingMerges)
+    ));
+
+    info.metadata.insert(
+        "tokenizer.ggml.merges".into(),
+        MetadataValue::Array {
+            element_type: 8,
+            values: Vec::new(),
+        },
+    );
+    let spec = LlamaSpec::from_gguf(&info).unwrap();
+    let tokenizer = spec.gpt2_tokenizer(ByteLevelPreTokenizer::Gpt2).unwrap();
+    assert_eq!(tokenizer.vocabulary().size(), VOCABULARY as u32);
+    assert_eq!(tokenizer.pre_tokenizer(), ByteLevelPreTokenizer::Gpt2);
+
+    info.metadata.insert(
+        "tokenizer.ggml.model".into(),
+        MetadataValue::String("llama".into()),
+    );
+    let spec = LlamaSpec::from_gguf(&info).unwrap();
+    assert!(matches!(
+        spec.gpt2_tokenizer(ByteLevelPreTokenizer::Llama3),
+        Err(TokenizerError::UnsupportedModel(model)) if model == "llama"
+    ));
+}
+
+#[test]
 fn sentence_piece_tokenizer_drives_text_generation_without_byte_fixtures() {
     let (mut info, storage) = fixture_types(true, TensorType::Q4_0, TensorType::F32);
     info.metadata.remove("tokenizer.ggml.bos_token_id");
@@ -1979,6 +2240,188 @@ fn batched_prompt_generation_matches_incremental_paths() {
 }
 
 #[test]
+fn batch_plan_cache_reuses_entries_and_evicts_lru() {
+    let (info, _) = fixture(true, TensorType::F32);
+    let spec = LlamaSpec::from_gguf(&info).unwrap();
+    let rope = spec.rope_config().unwrap();
+    let scale = 1. / (spec.metadata().head_dimension() as f32).sqrt();
+    let mut plans = LlamaBatchPlanCache::new(
+        spec,
+        rope,
+        scale,
+        PlanLimits::default(),
+        NonZeroUsize::new(2).unwrap(),
+    );
+    assert!(plans.is_empty());
+
+    let first = plans.plan(3).unwrap() as *const _;
+    let again = plans.plan(3).unwrap() as *const _;
+    assert_eq!(first, again);
+    assert_eq!(plans.cached_lengths().collect::<Vec<_>>(), [3]);
+
+    plans.plan(4).unwrap();
+    assert_eq!(plans.cached_lengths().collect::<Vec<_>>(), [4, 3]);
+    plans.plan(3).unwrap();
+    assert_eq!(plans.cached_lengths().collect::<Vec<_>>(), [3, 4]);
+    assert!(matches!(
+        plans.plan(0),
+        Err(LlamaLayerError::InvalidBatchTokens)
+    ));
+    assert_eq!(plans.cached_lengths().collect::<Vec<_>>(), [3, 4]);
+
+    plans.plan(5).unwrap();
+    assert_eq!(plans.cached_lengths().collect::<Vec<_>>(), [5, 3]);
+    assert_eq!(plans.len(), 2);
+}
+
+#[test]
+fn batch_plan_cache_prefill_matches_direct_batch_prefill() {
+    let (info, storage) = fixture_blocks(true, TensorType::Q4_0, TensorType::F32, 2);
+    let spec = LlamaSpec::from_gguf(&info).unwrap();
+    let weights = spec.load_packed(&info, &storage, BUDGET).unwrap();
+    let rope = spec.rope_config().unwrap();
+    let scale = 1. / (spec.metadata().head_dimension() as f32).sqrt();
+    let model = spec.model_plan(rope, scale, PlanLimits::default()).unwrap();
+    let registry = KernelRegistry::new();
+    let options = BatchPrefillOptions {
+        rope,
+        attention_scale: scale,
+        limits: PlanLimits::default(),
+        max_bytes: BUDGET,
+    };
+
+    let mut reference_cache = KvCache::new(model.cache_config().unwrap(), BUDGET).unwrap();
+    let expected = spec
+        .prefill_batch_for(
+            &weights,
+            &mut reference_cache,
+            &registry,
+            &[3, 4, 5],
+            options,
+        )
+        .unwrap()
+        .unwrap();
+
+    let mut cache = KvCache::new(model.cache_config().unwrap(), BUDGET).unwrap();
+    let mut plans = LlamaBatchPlanCache::new(
+        spec,
+        rope,
+        scale,
+        PlanLimits::default(),
+        NonZeroUsize::new(2).unwrap(),
+    );
+    let empty = plans
+        .prefill(&weights, &mut cache, &registry, &[], BUDGET)
+        .unwrap();
+    assert!(empty.is_none());
+    assert_eq!(cache.position(), 0);
+    plans
+        .prefill(&weights, &mut cache, &registry, &[3, 4], BUDGET)
+        .unwrap()
+        .unwrap();
+    cache.rewind(1).unwrap();
+    let reused = plans
+        .prefill(&weights, &mut cache, &registry, &[4, 5], BUDGET)
+        .unwrap()
+        .unwrap();
+    assert_eq!(cache.position(), 3);
+    let width = expected.len() / 3;
+    let reused_last = &reused[reused.len() - width..];
+    let expected_last = &expected[expected.len() - width..];
+    for (index, (value, expected)) in reused_last.iter().zip(expected_last).enumerate() {
+        assert!(
+            (value - expected).abs() <= 1e-5 * (1. + expected.abs()),
+            "logit {index}: {value} != {expected}"
+        );
+    }
+    assert_eq!(plans.cached_lengths().collect::<Vec<_>>(), [2]);
+}
+
+#[test]
+fn batch_plan_cache_generation_matches_incremental_paths() {
+    let (info, storage) = fixture_blocks(true, TensorType::Q4_0, TensorType::F32, 2);
+    let spec = LlamaSpec::from_gguf(&info).unwrap();
+    let weights = spec.load_packed(&info, &storage, BUDGET).unwrap();
+    let rope = spec.rope_config().unwrap();
+    let scale = 1. / (spec.metadata().head_dimension() as f32).sqrt();
+    let model = spec.model_plan(rope, scale, PlanLimits::default()).unwrap();
+    let registry = KernelRegistry::new();
+    let options = GreedyOptions {
+        max_steps: 3,
+        stop: None,
+        stop_sequences: &[],
+        max_bytes: BUDGET,
+    };
+    let prompt = [3u32, 4, 5];
+
+    let mut incremental_cache = KvCache::new(model.cache_config().unwrap(), BUDGET).unwrap();
+    let expected = greedy_generate(
+        &model,
+        &weights,
+        &mut incremental_cache,
+        &registry,
+        &prompt,
+        options,
+    )
+    .unwrap();
+
+    let mut plans = LlamaBatchPlanCache::new(
+        spec,
+        rope,
+        scale,
+        PlanLimits::default(),
+        NonZeroUsize::new(2).unwrap(),
+    );
+    let mut cache = KvCache::new(model.cache_config().unwrap(), BUDGET).unwrap();
+    let actual = plans
+        .greedy_generate(&weights, &mut cache, &registry, &prompt, options)
+        .unwrap();
+    assert_eq!(actual, expected);
+    assert_eq!(cache.position(), incremental_cache.position());
+    assert_eq!(plans.cached_lengths().collect::<Vec<_>>(), [3]);
+
+    let position = cache.position();
+    assert!(matches!(
+        plans.greedy_generate(&weights, &mut cache, &registry, &[], options),
+        Err(BatchPrefillError::Generation(GenerationError::EmptyPrompt))
+    ));
+    assert_eq!(cache.position(), position);
+
+    let sampling = SamplingOptions {
+        temperature: 1.,
+        top_k: Some(1),
+        top_p: None,
+        seed: 7,
+    };
+    let mut incremental_sampler = Sampler::new(sampling).unwrap();
+    let mut incremental_cache = KvCache::new(model.cache_config().unwrap(), BUDGET).unwrap();
+    let expected = sample_generate(
+        &model,
+        &weights,
+        &mut incremental_cache,
+        &registry,
+        &prompt,
+        options,
+        &mut incremental_sampler,
+    )
+    .unwrap();
+    let mut cache = KvCache::new(model.cache_config().unwrap(), BUDGET).unwrap();
+    let mut sampler = Sampler::new(sampling).unwrap();
+    let actual = plans
+        .sample_generate(
+            &weights,
+            &mut cache,
+            &registry,
+            &prompt,
+            options,
+            &mut sampler,
+        )
+        .unwrap();
+    assert_eq!(actual, expected);
+    assert_eq!(cache.position(), incremental_cache.position());
+}
+
+#[test]
 fn variable_prompt_batch_prefill_builds_a_plan_per_length() {
     let (info, storage) = fixture_blocks(true, TensorType::Q4_0, TensorType::F32, 2);
     let spec = LlamaSpec::from_gguf(&info).unwrap();
@@ -2133,4 +2576,599 @@ fn batched_prefill_matches_incremental_logits_and_advances_the_cache_once() {
             .is_none()
     );
     assert_eq!(cache.position(), 0);
+}
+
+fn scheduler_fixture() -> (rci_model::LlamaSpec, rci_gguf::GgufInfo, Vec<u8>) {
+    let (info, storage) = fixture_types(true, TensorType::Q4_0, TensorType::F32);
+    let spec = LlamaSpec::from_gguf(&info).unwrap();
+    (spec, info, storage)
+}
+
+#[test]
+fn scheduler_matches_independent_greedy_runs_and_interleaves_rows() {
+    let (spec, info, storage) = scheduler_fixture();
+    let weights = spec.load_packed(&info, &storage, BUDGET).unwrap();
+    let model = spec
+        .model_plan(
+            spec.rope_config().unwrap(),
+            1. / (spec.metadata().head_dimension() as f32).sqrt(),
+            PlanLimits::default(),
+        )
+        .unwrap();
+    let registry = KernelRegistry::new();
+    let mut scheduler =
+        MultiSequenceScheduler::new(&model, &weights, &registry, BUDGET, 1).unwrap();
+    assert!(scheduler.is_empty());
+    let cases = [(vec![3u32, 4], 3usize), (vec![5], 2), (vec![6, 7, 8], 1)];
+    for (prompt, max_steps) in &cases {
+        scheduler
+            .add_sequence(
+                prompt,
+                SequenceOptions {
+                    max_steps: *max_steps,
+                    stop: None,
+                    stop_sequences: Vec::new(),
+                },
+            )
+            .unwrap();
+    }
+    assert_eq!(scheduler.len(), cases.len());
+    assert_eq!(scheduler.active_sequences(), cases.len());
+    assert!(!scheduler.is_finished());
+
+    assert_eq!(scheduler.step().unwrap(), 1);
+    let positions: Vec<usize> = (0..scheduler.len())
+        .map(|sequence| scheduler.position(sequence).unwrap())
+        .collect();
+    assert_eq!(positions.iter().sum::<usize>(), 1);
+    assert_eq!(scheduler.row_budget(), 1);
+
+    scheduler.set_row_budget(2).unwrap();
+    let mut steps = Vec::new();
+    while !scheduler.is_finished() {
+        let rows = scheduler.step().unwrap();
+        assert!(rows > 0 && rows <= 2, "unexpected rows: {rows}");
+        steps.push(rows);
+    }
+    assert!(!steps.is_empty());
+    assert_eq!(scheduler.step().unwrap(), 0);
+    assert_eq!(scheduler.active_sequences(), 0);
+
+    for (sequence, (prompt, max_steps)) in cases.iter().enumerate() {
+        let options = GreedyOptions {
+            max_steps: *max_steps,
+            stop: None,
+            stop_sequences: &[],
+            max_bytes: BUDGET,
+        };
+        let mut cache = KvCache::new(model.cache_config().unwrap(), BUDGET).unwrap();
+        let expected =
+            greedy_generate(&model, &weights, &mut cache, &registry, prompt, options).unwrap();
+        assert_eq!(scheduler.generated(sequence).unwrap(), expected);
+        assert_eq!(
+            scheduler.position(sequence).unwrap(),
+            prompt.len() + max_steps
+        );
+        assert_eq!(scheduler.sequence_done(sequence), Some(true));
+    }
+    assert_eq!(scheduler.generated(cases.len()), None);
+    assert_eq!(scheduler.position(cases.len()), None);
+    assert_eq!(scheduler.sequence_done(cases.len()), None);
+}
+
+#[test]
+fn scheduler_stop_conditions_match_greedy_generation() {
+    let (spec, info, storage) = scheduler_fixture();
+    let weights = spec.load_packed(&info, &storage, BUDGET).unwrap();
+    let model = spec
+        .model_plan(
+            spec.rope_config().unwrap(),
+            1. / (spec.metadata().head_dimension() as f32).sqrt(),
+            PlanLimits::default(),
+        )
+        .unwrap();
+    let registry = KernelRegistry::new();
+    let prompt = [3u32];
+    for options in [
+        SequenceOptions {
+            max_steps: 8,
+            stop: Some(0),
+            stop_sequences: Vec::new(),
+        },
+        SequenceOptions {
+            max_steps: 8,
+            stop: None,
+            stop_sequences: vec![Vec::new(), vec![0]],
+        },
+    ] {
+        let mut scheduler =
+            MultiSequenceScheduler::new(&model, &weights, &registry, BUDGET, 2).unwrap();
+        scheduler.add_sequence(&prompt, options.clone()).unwrap();
+        let rows = scheduler.run().unwrap();
+        assert!(rows >= prompt.len());
+        assert_eq!(scheduler.generated(0).unwrap(), &[0]);
+        assert_eq!(scheduler.position(0).unwrap(), prompt.len());
+
+        let stop_sequences: Vec<&[u32]> =
+            options.stop_sequences.iter().map(Vec::as_slice).collect();
+        let greedy_options = GreedyOptions {
+            max_steps: options.max_steps,
+            stop: options.stop,
+            stop_sequences: &stop_sequences,
+            max_bytes: BUDGET,
+        };
+        let mut cache = KvCache::new(model.cache_config().unwrap(), BUDGET).unwrap();
+        let expected = greedy_generate(
+            &model,
+            &weights,
+            &mut cache,
+            &registry,
+            &prompt,
+            greedy_options,
+        )
+        .unwrap();
+        assert_eq!(scheduler.generated(0).unwrap(), expected);
+    }
+
+    let mut scheduler =
+        MultiSequenceScheduler::new(&model, &weights, &registry, BUDGET, 1).unwrap();
+    scheduler
+        .add_sequence(
+            &prompt,
+            SequenceOptions {
+                max_steps: 8,
+                stop: None,
+                stop_sequences: vec![vec![0]],
+            },
+        )
+        .unwrap();
+    scheduler.run().unwrap();
+    assert_eq!(scheduler.generated(0).unwrap(), &[0]);
+    assert_eq!(scheduler.position(0).unwrap(), prompt.len());
+}
+
+#[test]
+fn scheduler_paged_cache_matches_flat_backend() {
+    let (spec, info, storage) = scheduler_fixture();
+    let weights = spec.load_packed(&info, &storage, BUDGET).unwrap();
+    let model = spec
+        .model_plan(
+            spec.rope_config().unwrap(),
+            1. / (spec.metadata().head_dimension() as f32).sqrt(),
+            PlanLimits::default(),
+        )
+        .unwrap();
+    let registry = KernelRegistry::new();
+    let cases = [(vec![3u32, 4], 3usize), (vec![5, 6, 7], 2)];
+    let mut observed = Vec::new();
+    for kind in [
+        SequenceCacheKind::Flat,
+        SequenceCacheKind::Paged { block_size: 2 },
+    ] {
+        let mut scheduler = MultiSequenceScheduler::new_with_cache_kind(
+            &model, &weights, &registry, BUDGET, 2, kind,
+        )
+        .unwrap();
+        assert_eq!(scheduler.cache_kind(), kind);
+        for (prompt, max_steps) in &cases {
+            scheduler
+                .add_sequence(
+                    prompt,
+                    SequenceOptions {
+                        max_steps: *max_steps,
+                        stop: None,
+                        stop_sequences: Vec::new(),
+                    },
+                )
+                .unwrap();
+        }
+        assert_eq!(scheduler.run().unwrap(), 10);
+        for (sequence, (prompt, max_steps)) in cases.iter().enumerate() {
+            let expected = greedy_generate(
+                &model,
+                &weights,
+                &mut KvCache::new(model.cache_config().unwrap(), BUDGET).unwrap(),
+                &registry,
+                prompt,
+                GreedyOptions {
+                    max_steps: *max_steps,
+                    stop: None,
+                    stop_sequences: &[],
+                    max_bytes: BUDGET,
+                },
+            )
+            .unwrap();
+            assert_eq!(scheduler.generated(sequence).unwrap(), expected);
+            assert_eq!(
+                scheduler.position(sequence).unwrap(),
+                prompt.len() + max_steps
+            );
+        }
+        observed.push((
+            scheduler.generated(0).unwrap().to_vec(),
+            scheduler.position(0).unwrap(),
+            scheduler.generated(1).unwrap().to_vec(),
+            scheduler.position(1).unwrap(),
+        ));
+    }
+    assert_eq!(observed[0], observed[1]);
+
+    let scheduler =
+        MultiSequenceScheduler::new_paged(&model, &weights, &registry, BUDGET, 1, 2).unwrap();
+    assert_eq!(
+        scheduler.cache_kind(),
+        SequenceCacheKind::Paged { block_size: 2 }
+    );
+}
+
+#[test]
+fn scheduler_forked_sequence_matches_full_prompt_for_both_backends() {
+    let (spec, info, storage) = scheduler_fixture();
+    let weights = spec.load_packed(&info, &storage, BUDGET).unwrap();
+    let model = spec
+        .model_plan(
+            spec.rope_config().unwrap(),
+            1. / (spec.metadata().head_dimension() as f32).sqrt(),
+            PlanLimits::default(),
+        )
+        .unwrap();
+    let registry = KernelRegistry::new();
+    let prefix = [3u32, 4, 5];
+    let suffix = [6u32];
+    let full = [3u32, 4, 5, 6];
+    let options = SequenceOptions {
+        max_steps: 2,
+        stop: None,
+        stop_sequences: Vec::new(),
+    };
+    let expected = greedy_generate(
+        &model,
+        &weights,
+        &mut KvCache::new(model.cache_config().unwrap(), BUDGET).unwrap(),
+        &registry,
+        &full,
+        GreedyOptions {
+            max_steps: options.max_steps,
+            stop: options.stop,
+            stop_sequences: &[],
+            max_bytes: BUDGET,
+        },
+    )
+    .unwrap();
+
+    for kind in [
+        SequenceCacheKind::Flat,
+        SequenceCacheKind::Paged { block_size: 2 },
+    ] {
+        let mut scheduler = MultiSequenceScheduler::new_with_cache_kind(
+            &model, &weights, &registry, BUDGET, 1, kind,
+        )
+        .unwrap();
+        let source = scheduler
+            .add_sequence(
+                &prefix,
+                SequenceOptions {
+                    max_steps: 0,
+                    stop: None,
+                    stop_sequences: Vec::new(),
+                },
+            )
+            .unwrap();
+        assert_eq!(scheduler.run().unwrap(), prefix.len());
+        assert_eq!(scheduler.position(source).unwrap(), prefix.len());
+        assert!(scheduler.sequence_done(source).unwrap());
+
+        let child = scheduler
+            .fork_sequence(source, &suffix, options.clone())
+            .unwrap();
+        assert_eq!(scheduler.position(child).unwrap(), prefix.len());
+        assert_eq!(scheduler.generated(child).unwrap(), &[]);
+        scheduler.run().unwrap();
+        assert_eq!(scheduler.generated(child).unwrap(), expected);
+        assert_eq!(
+            scheduler.position(child).unwrap(),
+            prefix.len() + suffix.len() + options.max_steps
+        );
+        assert_eq!(scheduler.generated(source).unwrap(), &[]);
+        assert_eq!(scheduler.position(source).unwrap(), prefix.len());
+    }
+
+    let mut scheduler =
+        MultiSequenceScheduler::new(&model, &weights, &registry, BUDGET, 1).unwrap();
+    let source = scheduler
+        .add_sequence(&prefix, SequenceOptions::default())
+        .unwrap();
+    assert!(matches!(
+        scheduler.fork_sequence(source, &[], options.clone()),
+        Err(GenerationError::EmptyPrompt)
+    ));
+    assert!(matches!(
+        scheduler.fork_sequence(source + 1, &suffix, options.clone()),
+        Err(GenerationError::InvalidSchedule(_))
+    ));
+    let forked = scheduler.fork_sequence(source, &suffix, options).unwrap();
+    assert_eq!(scheduler.position(forked).unwrap(), 0);
+}
+
+#[test]
+fn zero_step_generation_does_not_advance_the_sampler() {
+    let (spec, info, storage) = scheduler_fixture();
+    let weights = spec.load_packed(&info, &storage, BUDGET).unwrap();
+    let model = spec
+        .model_plan(
+            spec.rope_config().unwrap(),
+            1. / (spec.metadata().head_dimension() as f32).sqrt(),
+            PlanLimits::default(),
+        )
+        .unwrap();
+    let registry = KernelRegistry::new();
+    let sampling = SamplingOptions {
+        temperature: 0.8,
+        top_k: Some(5),
+        top_p: None,
+        seed: 123,
+    };
+    let prompt = [3u32, 4];
+    let mut sampler = Sampler::new(sampling).unwrap();
+    let empty = sample_generate(
+        &model,
+        &weights,
+        &mut KvCache::new(model.cache_config().unwrap(), BUDGET).unwrap(),
+        &registry,
+        &prompt,
+        GreedyOptions {
+            max_steps: 0,
+            stop: None,
+            stop_sequences: &[],
+            max_bytes: BUDGET,
+        },
+        &mut sampler,
+    )
+    .unwrap();
+    assert!(empty.is_empty());
+    let after_zero = sample_generate(
+        &model,
+        &weights,
+        &mut KvCache::new(model.cache_config().unwrap(), BUDGET).unwrap(),
+        &registry,
+        &prompt,
+        GreedyOptions {
+            max_steps: 3,
+            stop: None,
+            stop_sequences: &[],
+            max_bytes: BUDGET,
+        },
+        &mut sampler,
+    )
+    .unwrap();
+    let mut fresh = Sampler::new(sampling).unwrap();
+    let expected = sample_generate(
+        &model,
+        &weights,
+        &mut KvCache::new(model.cache_config().unwrap(), BUDGET).unwrap(),
+        &registry,
+        &prompt,
+        GreedyOptions {
+            max_steps: 3,
+            stop: None,
+            stop_sequences: &[],
+            max_bytes: BUDGET,
+        },
+        &mut fresh,
+    )
+    .unwrap();
+    assert_eq!(after_zero, expected);
+}
+
+#[test]
+fn sampled_scheduler_matches_independent_sample_generation() {
+    let (spec, info, storage) = scheduler_fixture();
+    let weights = spec.load_packed(&info, &storage, BUDGET).unwrap();
+    let model = spec
+        .model_plan(
+            spec.rope_config().unwrap(),
+            1. / (spec.metadata().head_dimension() as f32).sqrt(),
+            PlanLimits::default(),
+        )
+        .unwrap();
+    let registry = KernelRegistry::new();
+    let penalties = PenaltyOptions {
+        repetition: 1.2,
+        frequency: 0.1,
+        presence: 0.05,
+    };
+    let cases = [
+        (
+            vec![3u32, 4],
+            3usize,
+            SamplingOptions {
+                temperature: 0.8,
+                top_k: Some(7),
+                top_p: Some(0.9),
+                seed: 42,
+            },
+        ),
+        (
+            vec![5u32],
+            2,
+            SamplingOptions {
+                temperature: 1.1,
+                top_k: Some(5),
+                top_p: None,
+                seed: 7,
+            },
+        ),
+    ];
+    for kind in [
+        SequenceCacheKind::Flat,
+        SequenceCacheKind::Paged { block_size: 2 },
+    ] {
+        let mut scheduler = MultiSequenceScheduler::new_with_cache_kind(
+            &model, &weights, &registry, BUDGET, 1, kind,
+        )
+        .unwrap();
+        for (prompt, max_steps, sampling) in &cases {
+            scheduler
+                .add_sequence_with(
+                    prompt,
+                    SequenceOptions {
+                        max_steps: *max_steps,
+                        stop: None,
+                        stop_sequences: Vec::new(),
+                    },
+                    SequenceSelection::Sampled {
+                        sampling: *sampling,
+                        penalties,
+                    },
+                )
+                .unwrap();
+        }
+        scheduler.run().unwrap();
+        for (sequence, (prompt, max_steps, sampling)) in cases.iter().enumerate() {
+            let mut sampler = Sampler::new(*sampling).unwrap();
+            sampler.set_penalties(penalties).unwrap();
+            let expected = sample_generate(
+                &model,
+                &weights,
+                &mut KvCache::new(model.cache_config().unwrap(), BUDGET).unwrap(),
+                &registry,
+                prompt,
+                GreedyOptions {
+                    max_steps: *max_steps,
+                    stop: None,
+                    stop_sequences: &[],
+                    max_bytes: BUDGET,
+                },
+                &mut sampler,
+            )
+            .unwrap();
+            assert_eq!(scheduler.generated(sequence).unwrap(), expected);
+            assert_eq!(
+                scheduler.position(sequence).unwrap(),
+                prompt.len() + max_steps
+            );
+        }
+    }
+}
+
+#[test]
+fn sampled_fork_matches_full_prompt_without_penalties() {
+    let (spec, info, storage) = scheduler_fixture();
+    let weights = spec.load_packed(&info, &storage, BUDGET).unwrap();
+    let model = spec
+        .model_plan(
+            spec.rope_config().unwrap(),
+            1. / (spec.metadata().head_dimension() as f32).sqrt(),
+            PlanLimits::default(),
+        )
+        .unwrap();
+    let registry = KernelRegistry::new();
+    let sampling = SamplingOptions {
+        temperature: 0.9,
+        top_k: Some(6),
+        top_p: Some(0.85),
+        seed: 99,
+    };
+    let penalties = PenaltyOptions::default();
+    let selection = SequenceSelection::Sampled {
+        sampling,
+        penalties,
+    };
+    let prefix = [3u32, 4, 5];
+    let suffix = [6u32];
+    let full = [3u32, 4, 5, 6];
+    let options = SequenceOptions {
+        max_steps: 2,
+        stop: None,
+        stop_sequences: Vec::new(),
+    };
+    let mut reference_sampler = Sampler::new(sampling).unwrap();
+    let expected = sample_generate(
+        &model,
+        &weights,
+        &mut KvCache::new(model.cache_config().unwrap(), BUDGET).unwrap(),
+        &registry,
+        &full,
+        GreedyOptions {
+            max_steps: options.max_steps,
+            stop: None,
+            stop_sequences: &[],
+            max_bytes: BUDGET,
+        },
+        &mut reference_sampler,
+    )
+    .unwrap();
+
+    let mut scheduler =
+        MultiSequenceScheduler::new(&model, &weights, &registry, BUDGET, 1).unwrap();
+    let source = scheduler
+        .add_sequence(
+            &prefix,
+            SequenceOptions {
+                max_steps: 0,
+                stop: None,
+                stop_sequences: Vec::new(),
+            },
+        )
+        .unwrap();
+    scheduler.run().unwrap();
+    let child = scheduler
+        .fork_sequence_with(source, &suffix, options, selection)
+        .unwrap();
+    scheduler.run().unwrap();
+    assert_eq!(scheduler.generated(child).unwrap(), expected);
+    assert_eq!(scheduler.position(child).unwrap(), full.len() + 2);
+}
+
+#[test]
+fn scheduler_rejects_empty_prompts_and_zero_budgets() {
+    let (spec, info, storage) = scheduler_fixture();
+    let weights = spec.load_packed(&info, &storage, BUDGET).unwrap();
+    let model = spec
+        .model_plan(
+            spec.rope_config().unwrap(),
+            1. / (spec.metadata().head_dimension() as f32).sqrt(),
+            PlanLimits::default(),
+        )
+        .unwrap();
+    let registry = KernelRegistry::new();
+    assert!(matches!(
+        MultiSequenceScheduler::new(&model, &weights, &registry, BUDGET, 0),
+        Err(GenerationError::InvalidSchedule(_))
+    ));
+    let mut scheduler =
+        MultiSequenceScheduler::new(&model, &weights, &registry, BUDGET, 1).unwrap();
+    assert!(matches!(
+        scheduler.add_sequence(&[], SequenceOptions::default()),
+        Err(GenerationError::EmptyPrompt)
+    ));
+    assert!(matches!(
+        scheduler.set_row_budget(0),
+        Err(GenerationError::InvalidSchedule(_))
+    ));
+    assert!(matches!(
+        MultiSequenceScheduler::new_paged(&model, &weights, &registry, BUDGET, 1, 0),
+        Err(GenerationError::InvalidSchedule(_))
+    ));
+    assert!(matches!(
+        scheduler.add_sequence_with(
+            &[1],
+            SequenceOptions::default(),
+            SequenceSelection::Sampled {
+                sampling: SamplingOptions {
+                    temperature: 0.,
+                    top_k: None,
+                    top_p: None,
+                    seed: 1,
+                },
+                penalties: PenaltyOptions::default(),
+            }
+        ),
+        Err(GenerationError::InvalidSampling(_))
+    ));
+    assert!(scheduler.is_empty());
+    assert_eq!(scheduler.row_budget(), 1);
+    assert!(scheduler.is_empty());
+    assert!(scheduler.is_finished());
+    assert_eq!(scheduler.run().unwrap(), 0);
 }

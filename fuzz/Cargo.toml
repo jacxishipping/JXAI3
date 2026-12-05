@@ -1,0 +1,30 @@
+[package]
+name = "rci-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+rci-gguf = { path = "../crates/rci-gguf" }
+rci-quant = { path = "../crates/rci-quant" }
+
+[[bin]]
+name = "gguf_directory"
+path = "fuzz_targets/gguf_directory.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "quant_blocks"
+path = "fuzz_targets/quant_blocks.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]
+members = ["."]

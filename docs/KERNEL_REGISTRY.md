@@ -8,7 +8,7 @@ values to `run`. The registry module has a runnable dot-product example.
 cargo run -p rci-kernels --example inspect-kernels --locked
 ```
 
-The inspector prints detected hardware, twenty-five compiled scalar descriptors,
+The inspector prints detected hardware, thirty-seven compiled scalar descriptors,
 and the selection report from an executed dot product whose result is 14. It
 makes no SIMD or throughput claim.
 
@@ -54,8 +54,9 @@ return typed errors, rather than being made valid by fallback.
 
 Quantized dot, matvec, matmul and embedding requests carry an explicit
 `QuantType` plus packed byte slices, never typed packed tensors. FP32 operands
-and outputs remain views and must be contiguous. Eight scalar candidates cover
-Q4_0/Q8_0 dot, matvec, row-wise matmul and row gather; descriptor `dtype`
+and outputs remain views and must be contiguous. Twenty scalar candidates cover
+Q4_0/Q4_1/Q5_0/Q5_1/Q8_0 dot, matvec, row-wise matmul and row gather;
+descriptor `dtype`
 records the packed format and
 accumulation stays F32. The other format's candidate is rejected with
 `Rejection::DType`, reduction width must be a multiple of 32, and row/matrix
@@ -86,8 +87,8 @@ crate. This avoids implying that hardware capability creates executable code.
 Capabilities are sampled at construction, not pinned to a CPU or continuously
 refreshed. The existing heterogeneous-CPU and compiler target-feature caveats
 in HARDWARE_DISCOVERY.md apply. There is no autotuning, affinity, parallel
-execution, external registration, forced backend option or fused quantized
-dequantize-plus-GEMM.
+execution, external registration, forced backend option, SIMD, packing or
+separately dequantized GEMM.
 Only attention has a typed scratch handoff; generic fixed candidate scratch remains unsupported. Source scalar loops may be autovectorized by the compiler.
 Reports and metadata are allocated during dispatch; overhead has not been tuned.
 
@@ -103,8 +104,8 @@ cargo test -p rci-kernels --locked
 
 Eight decoder-operator tests additionally execute embedding, SiLU, SwiGLU and
 softmax, check their selected IDs, and verify invalid embedding/softmax previews
-fail without writing. The built-in registry now has twenty-five scalar
-descriptors, including eight quantized dot/matvec/matmul/embedding entries.
+fail without writing. The built-in registry now has thirty-seven scalar
+descriptors, including twenty quantized dot/matvec/matmul/embedding entries.
 
 RoPE requests carry validated RopeConfig and explicit or contiguous integer
 positions. Selection checks rank-three equal shapes, rotary width and the full

@@ -1,6 +1,7 @@
 # Quantization blocks
 
-`rci-quant` implements the byte-level contracts for the Q4_0 and Q8_0 block
+`rci-quant` implements the byte-level contracts for the Q4_0, Q4_1, Q5_0, Q5_1
+and Q8_0 block
 formats used by GGUF. It provides scalar decode, dot-product and matvec
 references, and the kernel registry exposes format-specific dispatch entries.
 It does not construct a graph or execute a quantized checkpoint.
@@ -12,11 +13,16 @@ Both formats use `QK = 32` elements per block.
 | Format | Bytes per block | Layout |
 |---|---|---|
 | Q4_0 | 18 | little-endian binary16 `d`, then 16 packed bytes |
+| Q4_1 | 20 | binary16 `d`, binary16 `m`, then 16 packed bytes |
+| Q5_0 | 22 | binary16 `d`, four high-bit bytes, then 16 packed bytes |
+| Q5_1 | 24 | binary16 `d`, binary16 `m`, four high-bit bytes, then 16 packed bytes |
 | Q8_0 | 34 | little-endian binary16 `d`, then 32 signed bytes |
 
 Q4_0 element order follows the GGUF encoder: packed byte `j` stores element `j`
 in its low nibble and element `j + 16` in its high nibble, each decoded as
-`d * (nibble - 8)`. Q8_0 decodes byte `j` as `d * int8(byte_j)`.
+`d * (nibble - 8)`. Q4_1 decodes `d * nibble + m`. Q5_0 uses the low/high
+nibble plus its corresponding high bit, then `d * (code - 16)`. Q5_1 applies
+`d * code + m`. Q8_0 decodes byte `j` as `d * int8(byte_j)`.
 
 `f16_bits_to_f32` decodes signed zero, subnormals, normals, infinities and NaN
 without an external dependency.
@@ -32,8 +38,15 @@ without an external dependency.
 - `matvec(format, matrix, rows, cols, x, out)` requires block-aligned columns,
   exact matrix/input/output lengths, and validates the whole shape before
   writing any output.
+- `matmul(format, matrix, rows, cols, x, tokens, out)` consumes contiguous
+  `[tokens, cols]` input and writes `[tokens, rows]`. Each packed block is
+  decoded once per row and accumulated across all tokens, with the same
+  per-token f64 accumulation order as `dot`.
 - `row_bytes(format, cols)` rejects non-block-aligned column counts and checked
   multiplication overflow.
+- `OwnedQuantizedMatrix` validates the same layout, owns an immutable
+  reference-counted byte buffer and exposes a zero-copy `as_matrix` view for
+  queued or multi-session execution.
 - `QuantizedMatrix::new` borrows packed bytes for a validated `rows`/`cols`
   shape; `matvec` delegates to the same scalar reference without decoding the
   whole matrix into FP32.
@@ -69,7 +82,8 @@ Dispatch is scalar; no SIMD or fused path is claimed.
 
 ## Tensor metadata integration
 
-`rci-tensor` exposes Q4_0/Q8_0 block metadata (32 elements; 18/34 encoded bytes)
+`rci-tensor` exposes block metadata for every format (32 elements; 18/20/22/24/34
+encoded bytes)
 and accepts contiguous, block-aligned quantized shapes. Logical and storage byte
 lengths derive from the block count; strided quantized layouts and unaligned
 shapes fail explicitly. No typed view or scalar interpretation is created for
@@ -77,7 +91,8 @@ packed data.
 
 ## GGUF directory integration
 
-`rci-gguf` now recognizes GGUF tensor type IDs 2 (Q4_0) and 8 (Q8_0). Because
+`rci-gguf` recognizes GGUF tensor type IDs 2 (Q4_0), 3 (Q4_1), 6 (Q5_0), 7
+(Q5_1) and 8 (Q8_0). Because
 GGUF dimensions are fastest-first, the parser requires dimension zero to be a
 multiple of 32 and computes `byte_len = elements / 32 * block_bytes`. Other
 quantized IDs (for example Q4_1, Q5_0, Q5_1) still fail explicitly with
@@ -98,9 +113,8 @@ cargo run -p rci-quant --example dequantize --locked
 
 ## Limits
 
-- No Q4_1, Q5_0, Q5_1 or K-quant block families.
-- No SIMD, fused dequantize-and-GEMM, packing or autotuning.
-- No fused dequantize-and-GEMM in the registry; it calls the scalar dot/matvec
-  references per row.
+- No K-quant block families.
+- No SIMD, packing, autotuning or separately dequantized GEMM. `matmul` fuses
+  block decode with accumulation but remains a scalar reference.
 - The registry does not execute decoded model weights or a quantized checkpoint.
 - Dot/matvec are scalar references intended as correctness oracles.

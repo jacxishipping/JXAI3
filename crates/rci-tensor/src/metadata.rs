@@ -3,6 +3,9 @@ use crate::TensorError;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QuantizationFormat {
     Q4_0,
+    Q4_1,
+    Q5_0,
+    Q5_1,
     Q8_0,
 }
 
@@ -23,6 +26,9 @@ impl QuantizationFormat {
     pub const fn encoded_bytes_per_block(self) -> usize {
         match self {
             Self::Q4_0 => 18,
+            Self::Q4_1 => 20,
+            Self::Q5_0 => 22,
+            Self::Q5_1 => 24,
             Self::Q8_0 => 34,
         }
     }

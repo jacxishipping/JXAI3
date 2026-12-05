@@ -156,6 +156,9 @@ fn wrong_dtype_and_stride_rank_fail_explicitly() {
 fn packed_formats_expose_blocks_but_never_scalar_slices() {
     for (format, bytes) in [
         (QuantizationFormat::Q4_0, 18),
+        (QuantizationFormat::Q4_1, 20),
+        (QuantizationFormat::Q5_0, 22),
+        (QuantizationFormat::Q5_1, 24),
         (QuantizationFormat::Q8_0, 34),
     ] {
         let dtype = DType::Quantized(format);

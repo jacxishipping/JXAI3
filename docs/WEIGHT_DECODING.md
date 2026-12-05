@@ -10,7 +10,8 @@ receives only the requested tensor.
 - F32: little-endian IEEE 754 binary32.
 - F16: IEEE 754 binary16, widened through `rci_quant::f16_bits_to_f32`.
 - BF16: truncated binary32 bits, widened by shifting into the float exponent.
-- Q4_0 and Q8_0: 32-element blocks decoded by `rci_quant::dequantize`.
+- Q4_0, Q4_1, Q5_0, Q5_1 and Q8_0: 32-element blocks decoded by
+  `rci_quant::dequantize`.
 
 Other GGUF tensor types are reported as `UnsupportedType`; widening integers or
 F64 is not guessed. A tensor type must match the byte length it declares.
@@ -55,7 +56,7 @@ or inference is created, and packed tensors are widened in memory.
 
 ## Zero-expansion packed path
 
-`rci_model::packed_matrix` validates and borrows one Q4_0/Q8_0 rank-two tensor as
+`rci_model::packed_matrix` validates and borrows one quantized rank-two tensor as
 a `rci_quant::QuantizedMatrix`, without decoding or copying. `LlamaSpec::
 load_packed` uses it for every projection matrix and decodes only the rank-one
 normalization vectors. `PackedLlamaWeights` therefore keeps encoded matrices
@@ -64,9 +65,10 @@ pointing into the caller's storage and allocates FP32 space only for norms;
 decoded norms and excludes metadata.
 
 Matrix views expose `rows`, `cols`, `format`, encoded `bytes` and `matvec`, which
-delegates to the validated scalar Q4_0/Q8_0 matvec. Untied output matrices are
+delegates to the validated scalar quantized matvec. Untied output matrices are
 borrowed too; a tied output returns a copy of the token-matrix view. All
-acceptance rules still apply: matrices must be rank two and Q4_0/Q8_0, byte
+acceptance rules still apply: matrices must be rank two and one of the
+supported quantized formats, byte
 lengths and ranges are revalidated, and GGUF `[cols, rows]` becomes borrowed
 `rows`/`cols` accessors. A packed load itself builds no graph; `LlamaSpec::ffn_plan`
 separately constructs a checked residual FFN plan over these views (see
@@ -82,7 +84,7 @@ cargo run -p rci-model --example decode-tensor --locked
   and `load_packed` loop over a validated map but perform no execution.
 - The packed path still decodes rank-one norms to FP32; the FFN plan builder
   consumes borrowed projections but does not fuse dequantization.
-- Decoding widens F16/BF16/Q4_0/Q8_0 to FP32, so retained bytes are four per
+- Decoding widens F16/BF16 and every quantized format to FP32, so retained bytes are four per
   element even for packed inputs. Streaming or packed execution is future work.
 - The byte snapshot may come from a memory map, but this API does not own or map
   files itself.

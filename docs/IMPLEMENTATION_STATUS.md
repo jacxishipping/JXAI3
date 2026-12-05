@@ -579,7 +579,8 @@ packed bytes, never typed packed views; FP32 vector operands must be contiguous
 and the reduction width must be block-aligned. Descriptor dtype records the
 packed format, accumulation remains F32, and the other format is rejected with
 `Rejection::DType`. Four new dispatch tests cover dot, matvec, format rejection
-and shape/alignment errors. No fused dequantize-plus-GEMM, SIMD path or
+and shape/alignment errors. Fused block-decode matmul exists for multiple
+tokens, but no SIMD path or
 quantized checkpoint execution is claimed.
 
 ## M2 — Llama GGUF metadata and tensor-map validation
@@ -641,12 +642,49 @@ registry)` checks the packed-weight count and every matrix shape before any node
 runs, then dispatches `scalar.q4_0.matvec` or `scalar.q8_0.matvec` through the
 registry. Construction rejects non-block-aligned columns, shape inference
 enforces `[K]` input against `(M,K)` weights, and plain execution of a plan that
-needs packed weights fails explicitly. Sessions and pools remain FP32-only.
+needs packed weights fails explicitly. The follow-up section adds packed
+session and pool entry points.
 
 Four tests cover Q4_0/Q8_0 dispatch with reported kernel IDs, plain-execution
 rejection, borrowed-shape checks and construction errors. This section adds only
 projection nodes; later sections build layer and full-model graphs on top. See
 [RUNTIME_CORE.md](RUNTIME_CORE.md).
+
+## M2 — Packed sessions and queued packed requests
+
+Added `PackedSession`, created by `ExecutionPlan::create_packed_session` or
+`create_packed_session_with_config`. It validates borrowed packed matrices once
+at construction, keeps them for every run and exposes the same request state,
+output/report access and reset behavior as `Session`. Reset drops run buffers
+but retains the packed-weight borrows.
+
+`rci-quant` gained `OwnedQuantizedMatrix`, a validated reference-counted byte
+owner with a zero-copy `as_matrix` view. `WorkerPool::try_submit_packed` and
+`try_submit_packed_with_tokens` validate shapes before admission, move the
+owned matrices into the request and release them with the result. Packed bytes
+are intentionally outside the pool payload lease, while inputs and intermediate
+FP32 payload stay under existing limits.
+
+Tests cover packed-session reuse/reset and construction rejection, plus pooled
+Q4_0 requests matching direct execution and shape rejection before reservation.
+Session and pool behavior remains synchronous/serial within each request; no
+parallel or performance claim is added.
+
+## M2 — Q4_1, Q5_0 and Q5_1 quantized formats
+
+Extended `rci-quant` with GGUF Q4_1, Q5_0 and Q5_1 32-element block decoders,
+plus generic dequantize/dot/matvec support and convenience wrappers. Q4_1 adds a
+binary16 minimum to the Q4 layout. Q5_0 and Q5_1 add four high-bit bytes; Q5_0
+then offsets by 16 and Q5_1 adds a minimum.
+
+The formats propagate through `rci-tensor` block metadata, GGUF type IDs 3/6/7,
+weight decoding and packed borrowing, `LlamaSpec` accepted types, and
+`rci-kernels` with twelve new scalar candidates and `Precision` variants.
+Tests cover decoder bit layouts, generic paths, tensor metadata, GGUF parsing,
+full and packed model loading, kernel dispatch, and model-derived FFN/layer
+execution for every format. These remain scalar reference implementations:
+`matmul` fuses block decode with accumulation, but there is no SIMD or
+separately dequantized GEMM or performance claim.
 
 ## M4 — Llama FFN block plan
 
@@ -755,11 +793,23 @@ Tests compare a prefill-plus-step sequence with a single incremental prefill ove
 an independent cache and verify cache positions. This changes no graph math and
 makes no performance claim.
 
+## M2 — Decoder generation methods
+
+Added high-level `LlamaDecoder` methods: `greedy_decode`, `greedy_generate`,
+`sample_decode` and `sample_generate`. They reuse the decoder's normalization
+buffers and packed-matrix handles, so a caller can prefill a shared prefix and
+then run generation without constructing a new decoder. The free generation
+functions now delegate to these methods.
+
+Tests prefill one prefix segment, generate the rest through the decoder method
+and compare it with a free-function run over a fresh cache, covering both greedy
+and seeded sampling paths and final cache positions.
+
 ## M2 — Batched prefill plan
 
 Added `Operator::QuantizedMatmul` and matching Q4_0/Q8_0 candidates, taking a
-`[tokens, cols]` FP32 matrix to `[tokens, rows]`. The registry now has 25 scalar
-descriptors, eight quantized.
+`[tokens, cols]` FP32 matrix to `[tokens, rows]`. The registry now has 37 scalar
+descriptors, twenty quantized.
 
 Added `LlamaSpec::batch_plan` and `LlamaBatchPlan`. The fixed token count is
 chosen at construction so runtime shapes and storage remain statically
@@ -788,6 +838,27 @@ return `None` without touching the cache, and plan/execution failures remain
 distinguishable. Tests compare a four-token batched run against incremental
 prefill prefixes, plus empty input and invalid attention-scale handling.
 
+## M2 — Bounded batch plan cache
+
+Added `LlamaBatchPlanCache`, a cloned-spec wrapper that retains validated batch
+plans keyed by token count. Hits move an entry to the front of the retention
+order; misses build and validate first, then evict the least-recently-used entry
+only when the configurable `NonZeroUsize` capacity is reached. Its `prefill`
+method accepts a prompt of any nonempty length and returns `None` for empty
+input without building a plan or touching the cache. Failed plan builds leave
+the cache unchanged.
+
+Tests check pointer-stable reuse, LRU ordering, eviction, invalid token counts,
+empty input, cache position and parity with direct batched prefill after a
+rewound shared prefix.
+
+Added `LlamaBatchPlanCache::greedy_generate` and `sample_generate`. They prefill
+through the cached plan, use its final row for the first generated token and
+continue through that plan's embedded decoder, so callers avoid rebuilding the
+batch graph for generation. Empty prompts fail before touching the cache. Tests
+compare both paths with incremental generation and check cache positions and the
+empty-prompt error.
+
 ## M2 — Seeded sampling, penalties and stop sequences
 
 Added `Sampler` with finite positive temperature, optional positive top-k and
@@ -806,10 +877,13 @@ tokens. `clear_history` restores neutral behavior.
 over generated tokens, empty sequences are ignored, and the matching sequence is
 included without being executed as another input.
 
+A zero `max_steps` still prefills the prompt but selects no token, so it does
+not consume sampler randomness or extend sampled history beyond the prompt.
+
 Tests cover option and penalty validation, deterministic replay,
 top-k/top-p/penalty selection, history recording and clearing, all-nonfinite
 logits, cache advancement, stop-token and stop-sequence inclusion, ignored
-empty sequences and empty-prompt rejection.
+empty sequences, empty-prompt rejection and zero-step sampler neutrality.
 This is reference sampling only; no distribution or quality claim is made.
 
 ## M2 — Tokenizer text adapter
@@ -854,8 +928,60 @@ strings, special-token classification, token/byte limits and explicit
 configuration errors. Merge operands and results must exist in the vocabulary;
 duplicate pairs are rejected. Tests cover ASCII and non-ASCII round trips,
 multi-word merges, specials, limits, missing pieces, malformed merges and
-unmapped decode characters. Input special-token strings and text normalization
-remain unsupported.
+unmapped decode characters. Input special-token strings and Unicode
+normalization remain unsupported.
+
+## M2 — Byte-level pre-tokenization boundaries
+
+Added `ByteLevelPreTokenizer::{None,Gpt2,Llama3}` and
+`Gpt2BpeTokenizer::with_pre_tokenizer`. Chunks are computed before the
+byte-to-Unicode mapping and merged independently, so BPE merges do not cross
+reference-like category boundaries. GPT-2 mode handles contractions, optional
+spaces before letters/numbers, number runs and punctuation runs. Llama-3 mode
+adds one non-newline punctuation prefix before letters and groups at most three
+digits. The default constructor keeps the earlier whole-input behavior.
+
+Added `LlamaSpec::gpt2_tokenizer(pre_tokenizer)` and
+`TokenizerError::MissingMerges`; GGUF `tokens`/`merges`/types are reused with
+the model label checked when present. Tests cover boundary-sensitive merges,
+digit grouping, punctuation prefixes, round trips and model-derived builders.
+Rust Unicode classes approximate the model regexes, so non-ASCII chunking can
+differ; no Unicode normalization is added.
+
+## M2 — Paged block KV storage
+
+Added `PagedKvCache` and `PagedKvCacheConfig`. Logical rows are mapped through a
+block table; each block stores `[block_size, kv_heads, head_dim]` keys and values
+for every layer. Blocks are allocated on demand, charged against a retained-byte
+ceiling, released by `rewind`/`reset`, and reused through a free list. Appends
+validate every layer and absolute capacity before allocating, and a failed
+allocation rolls back newly reserved blocks. `materialize_layer_keys` and
+`materialize_layer_values` produce flat contiguous copies for existing attention
+kernels.
+
+Cached runtime execution now accepts either backend through `KvCacheAccess`.
+`PagedKvCache` implements staged transactions and materializes committed plus
+staged rows for the existing contiguous attention kernel. Model prefill and
+decode are covered by a test that compares paged and flat logits, decode tokens,
+positions and rewind behavior. Attention is not yet gather-based; block sharing
+across sequences, eviction and a paged-attention kernel remain future work.
+
+## M2 — YaRN, dynamic-NTK and frequency multipliers
+
+Added `RopeConfig::with_frequency_scales`, `RopeConfig::yarn` and
+`RopeConfig::dynamic_ntk`. Up to 128 per-pair multipliers and a global
+sine/cosine amplitude are retained inline, keeping `RopeConfig` copyable. The
+scalar RoPE kernel multiplies each inverse frequency by its pair scale and both
+coefficients by the amplitude.
+
+`LlamaRopeScaling` records absent, linear, YaRN and fixed dynamic-NTK metadata.
+`rope_config` now builds YaRN interpolation from
+`llama.rope.scaling.original_context_length`, `yarn_beta_fast`,
+`yarn_beta_slow` and an optional `attn_factor`, and applies dynamic-NTK base
+adjustment from the original to model context. Tests cover independent
+frequency/amplitude rotation, YaRN/dynamic parameter validation and
+metadata-derived configurations. Layout detection and arbitrary checkpoint
+frequency arrays beyond the inline limit remain unsupported.
 
 ## M2 — Llama RoPE metadata
 
@@ -870,14 +996,61 @@ interleaved pairing explicitly because GGUF has no portable layout key. Tests
 cover defaults, linear scaling, invalid rotary width, unsupported scaling type
 and explicit layout selection.
 
+## M2 — CI hardening: Miri, AddressSanitizer and fuzzing
+
+CI now runs three additional jobs. Miri executes the integration tests for
+`rci-tensor`, `rci-quant` and `rci-attention` with strict provenance and
+isolation disabled (proptest file persistence needs `getcwd`); the
+`f16_conversion_handles_special_and_subnormal_values` test is skipped because
+Miri's `f32::powi` rounding differs from native execution. AddressSanitizer runs
+the same crate tests under nightly with `-Zsanitizer=address`.
+
+A detached `fuzz/` workspace provides `GGUF` directory parsing and packed-block
+decoding targets. Each CI run performs a 10,000-input smoke campaign. Locally,
+both targets built and completed 10,000 runs without findings. These checks
+supplement, but do not replace, independent unsafe review; all library crates
+still deny project-owned unsafe code.
+
+## M2 — Multi-sequence row scheduling
+
+`MultiSequenceScheduler` owns one cache per sequence and precomputes
+normalization inputs and packed projections once. The default flat backend
+reserves the full context; `new_paged` or `new_with_cache_kind` select a
+`PagedKvCache` per sequence so short prompts allocate blocks lazily.
+`add_sequence` accepts a nonempty prompt plus per-sequence `max_steps`,
+single-token stop and owned stop sequences. `add_sequence_with` also accepts a
+greedy or sampled `SequenceSelection`; each sampled sequence owns its sampler
+with prompt and generated history. Invalid sampling options fail before cache
+allocation. `step` advances active sequences round-robin, counting each prompt
+or decode row against a configurable positive row budget; `set_row_budget`
+changes the limit between steps and `run` drains all work. Done sequences are
+skipped. A failed prompt row remains retryable; a failed decode execution
+removes the selected token, while an exhausted max-step or stop condition
+leaves the final selected token unexecuted.
+`fork_sequence(source, suffix, options)` reuses a source's committed cache
+position and prefills only the suffix. `fork_sequence_with` selects greedily or
+by sampling, with sampled history starting at the suffix. The flat backend
+copies prefix rows; the paged backend shares committed blocks and copies a
+shared partial block before writing.
+
+Tests compare generated tokens, positions and completion against independent
+`greedy_generate` and `sample_generate` runs after interleaving prompts under
+changing budgets. They also compare flat and paged backends, forked prefixes
+against a full-prompt reference, and cover stop tokens, stop sequences, empty
+prompts, zero row budgets, zero paged block sizes and invalid sampling. This is
+dynamic scheduling of independent rows, not a fused multi-sequence graph.
+Unforked sequences do not share state; flat memory grows with sequence count
+times context length while paged memory grows with allocated blocks. Local
+verification also passed all-target AArch64 cross-compilation, the full CI Miri
+and AddressSanitizer jobs, release-mode workspace tests, and 10,000-run
+campaigns for both fuzz targets; native ARM CI remains pending. Automatic
+prefix detection, admission, eviction and continuous batching remain future
+work.
+
 ## Next work
 
-Add in-graph dynamic batch resizing and model-family normalization and
-pre-tokenization. Add automatic rotary-layout detection for checkpoint families
-where it is well-defined, and support additional scaling types only with
-reference tests. Add packed session/pool support and
-multi-token graph variants. Actual checkpoint provenance and inference
-qualification remain separate.
-Quantized execution, generation, SIMD and performance qualification remain
-pending. Actual checkpoint/tokenizer provenance and inference qualification
-remain separate. Broader isolated pool scaling remains qualification work.
+Add in-graph dynamic batch resizing, multi-token graph variants and
+model-family normalization. Add automatic rotary-layout detection for
+checkpoint families where it is well-defined. Actual checkpoint provenance and
+inference qualification remain separate. SIMD and performance qualification
+remain pending. Broader isolated pool scaling remains qualification work.

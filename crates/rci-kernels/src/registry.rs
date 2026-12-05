@@ -48,6 +48,7 @@ pub enum Operation {
 
 /// Typed requests prevent scalar/quantized storage reinterpretation. Construction
 /// borrows output exclusively; selection alone never writes it.
+#[allow(clippy::large_enum_variant)]
 pub enum Request<'a, 'data> {
     AddRows {
         a: &'a TensorView<'data, f32>,
@@ -206,6 +207,9 @@ impl Request<'_, '_> {
             | Self::QuantizedMatmul { format, .. }
             | Self::QuantizedEmbedding { format, .. } => Some(match format {
                 crate::QuantType::Q4_0 => Precision::Q4_0,
+                crate::QuantType::Q4_1 => Precision::Q4_1,
+                crate::QuantType::Q5_0 => Precision::Q5_0,
+                crate::QuantType::Q5_1 => Precision::Q5_1,
                 crate::QuantType::Q8_0 => Precision::Q8_0,
             }),
             _ => None,
@@ -547,6 +551,9 @@ pub enum Precision {
     F32,
     F64,
     Q4_0,
+    Q4_1,
+    Q5_0,
+    Q5_1,
     Q8_0,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -726,6 +733,54 @@ impl KernelRegistry {
                 Operation::QuantizedEmbedding,
                 Precision::Q8_0,
                 "scalar.q8_0.embedding",
+            ),
+            (Operation::QuantizedDot, Precision::Q4_1, "scalar.q4_1.dot"),
+            (Operation::QuantizedDot, Precision::Q5_0, "scalar.q5_0.dot"),
+            (Operation::QuantizedDot, Precision::Q5_1, "scalar.q5_1.dot"),
+            (
+                Operation::QuantizedMatvec,
+                Precision::Q4_1,
+                "scalar.q4_1.matvec",
+            ),
+            (
+                Operation::QuantizedMatvec,
+                Precision::Q5_0,
+                "scalar.q5_0.matvec",
+            ),
+            (
+                Operation::QuantizedMatvec,
+                Precision::Q5_1,
+                "scalar.q5_1.matvec",
+            ),
+            (
+                Operation::QuantizedMatmul,
+                Precision::Q4_1,
+                "scalar.q4_1.matmul",
+            ),
+            (
+                Operation::QuantizedMatmul,
+                Precision::Q5_0,
+                "scalar.q5_0.matmul",
+            ),
+            (
+                Operation::QuantizedMatmul,
+                Precision::Q5_1,
+                "scalar.q5_1.matmul",
+            ),
+            (
+                Operation::QuantizedEmbedding,
+                Precision::Q4_1,
+                "scalar.q4_1.embedding",
+            ),
+            (
+                Operation::QuantizedEmbedding,
+                Precision::Q5_0,
+                "scalar.q5_0.embedding",
+            ),
+            (
+                Operation::QuantizedEmbedding,
+                Precision::Q5_1,
+                "scalar.q5_1.embedding",
             ),
         ] {
             candidates.push(Candidate {
@@ -949,28 +1004,7 @@ fn execute_scalar(request: Request<'_, '_>) -> Result<Option<f32>, KernelError> 
                 .ok_or(KernelError::InvalidLayout {
                     operation: "quantized_matmul",
                 })?;
-            for token in 0..token_count {
-                let start_x = token
-                    .checked_mul(cols)
-                    .ok_or(rci_quant::QuantError::ArithmeticOverflow)?;
-                let end_x = start_x
-                    .checked_add(cols)
-                    .ok_or(rci_quant::QuantError::ArithmeticOverflow)?;
-                let start_out = token
-                    .checked_mul(rows)
-                    .ok_or(rci_quant::QuantError::ArithmeticOverflow)?;
-                let end_out = start_out
-                    .checked_add(rows)
-                    .ok_or(rci_quant::QuantError::ArithmeticOverflow)?;
-                rci_quant::matvec(
-                    format,
-                    matrix,
-                    rows,
-                    cols,
-                    &x[start_x..end_x],
-                    &mut out[start_out..end_out],
-                )?;
-            }
+            rci_quant::matmul(format, matrix, rows, cols, x, token_count, out)?;
         }
         Request::QuantizedEmbedding {
             format,

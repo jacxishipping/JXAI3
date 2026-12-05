@@ -251,3 +251,65 @@ fn quantized_matmul_writes_one_output_row_per_token() {
         KernelError::ShapeMismatch { .. }
     ));
 }
+
+fn q4_1_row() -> Vec<u8> {
+    let mut row = 0x3C00u16.to_le_bytes().to_vec();
+    row.extend_from_slice(&0u16.to_le_bytes());
+    row.extend_from_slice(&[0x99; 16]);
+    row
+}
+
+fn q5_0_row() -> Vec<u8> {
+    let mut row = 0x3C00u16.to_le_bytes().to_vec();
+    row.extend_from_slice(&0u32.to_le_bytes());
+    row.extend_from_slice(&[0x99; 16]);
+    row
+}
+
+fn q5_1_row() -> Vec<u8> {
+    let mut row = 0x3C00u16.to_le_bytes().to_vec();
+    row.extend_from_slice(&0u16.to_le_bytes());
+    row.extend_from_slice(&0u32.to_le_bytes());
+    row.extend_from_slice(&[0x99; 16]);
+    row
+}
+
+#[test]
+fn q4_1_q5_0_q5_1_select_their_own_candidates() {
+    let registry = KernelRegistry::new();
+    let x = vec![1f32; 32];
+    let input = TensorView::new(&x, metadata(32)).unwrap();
+    for (format, row, expected, precision, prefix) in [
+        (QuantType::Q4_1, q4_1_row(), 288.0, Precision::Q4_1, "q4_1"),
+        (QuantType::Q5_0, q5_0_row(), -224.0, Precision::Q5_0, "q5_0"),
+        (QuantType::Q5_1, q5_1_row(), 288.0, Precision::Q5_1, "q5_1"),
+    ] {
+        let result = registry
+            .run(Request::QuantizedDot {
+                format,
+                row: &row,
+                x: &input,
+            })
+            .unwrap();
+        assert_eq!(result.scalar_value, Some(expected));
+        assert_eq!(result.report.selected.id, format!("scalar.{prefix}.dot"));
+        assert_eq!(result.report.selected.dtype, precision);
+
+        let mut matrix = row.clone();
+        matrix.extend_from_slice(&row);
+        let mut values = [7f32; 2];
+        let mut output = TensorViewMut::new(&mut values, metadata(2)).unwrap();
+        let result = registry
+            .run(Request::QuantizedMatvec {
+                format,
+                matrix: &matrix,
+                rows: 2,
+                cols: 32,
+                x: &input,
+                out: &mut output,
+            })
+            .unwrap();
+        assert_eq!(values, [expected, expected]);
+        assert_eq!(result.report.selected.id, format!("scalar.{prefix}.matvec"));
+    }
+}

@@ -289,3 +289,79 @@ fn empty_axes_still_validate_positions_and_reject_range_overflow_without_iterati
         .is_err()
     );
 }
+
+#[test]
+fn explicit_frequency_scales_and_amplitude_match_independent_rotation() {
+    let width = 4;
+    let layout = RopeLayout::SplitHalf;
+    let cfg =
+        RopeConfig::with_frequency_scales(width, 10000., 1., 64, layout, &[2.0, 0.5], 3.0).unwrap();
+    assert_eq!(cfg.frequency_scales(), &[2.0, 0.5]);
+    assert_eq!(cfg.amplitude(), 3.0);
+
+    let position = 7u32;
+    let data = [1.0f32, 2.0, 3.0, 4.0];
+    let input = TensorView::new(&data, meta(&[1, 1, width])).unwrap();
+    let mut output = [0f32; 4];
+    scalar::rope(
+        &input,
+        RopePositions::Explicit(&[position]),
+        cfg,
+        &mut TensorViewMut::new(&mut output, meta(&[1, 1, width])).unwrap(),
+    )
+    .unwrap();
+    for (pair, scale) in [2.0f64, 0.5].into_iter().enumerate() {
+        let theta = f64::from(position) * 10000f64.powf(-2.0 * pair as f64 / width as f64) * scale;
+        let (sin, cos) = (theta.sin() * 3.0, theta.cos() * 3.0);
+        let (a, b) = (pair, pair + width / 2);
+        close(
+            output[a],
+            f64::from(data[a]) * cos - f64::from(data[b]) * sin,
+        );
+        close(
+            output[b],
+            f64::from(data[a]) * sin + f64::from(data[b]) * cos,
+        );
+    }
+}
+
+#[test]
+fn yarn_and_dynamic_ntk_configurations_are_explicit_and_finite() {
+    let yarn = RopeConfig::yarn(8, 10000., 2048, 4096, 32., 1., RopeLayout::SplitHalf).unwrap();
+    assert_eq!(yarn.frequency_scales().len(), 4);
+    assert_eq!(yarn.frequency_scales()[0], 1.0);
+    assert!(yarn.frequency_scales()[3] < 1.0);
+    assert!(yarn.amplitude() > 1.0);
+
+    let dynamic = RopeConfig::dynamic_ntk(8, 10000., 2048, 4096, RopeLayout::Interleaved).unwrap();
+    let expected = 10000.0 * 2.0f32.powf(8.0 / 6.0);
+    close(dynamic.base(), f64::from(expected));
+    assert_eq!(dynamic.context_length(), 4096);
+
+    for invalid in [
+        RopeConfig::with_frequency_scales(4, 10000., 1., 8, RopeLayout::Interleaved, &[1.0], 1.0),
+        RopeConfig::with_frequency_scales(
+            4,
+            10000.,
+            1.,
+            8,
+            RopeLayout::Interleaved,
+            &[1.0, 0.0],
+            1.0,
+        ),
+        RopeConfig::with_frequency_scales(
+            4,
+            10000.,
+            1.,
+            8,
+            RopeLayout::Interleaved,
+            &[1.0, 1.0],
+            0.0,
+        ),
+        RopeConfig::yarn(8, 10000., 0, 4096, 32., 1., RopeLayout::Interleaved),
+        RopeConfig::yarn(8, 10000., 2048, 4096, 1., 32., RopeLayout::Interleaved),
+        RopeConfig::dynamic_ntk(2, 10000., 2048, 4096, RopeLayout::Interleaved),
+    ] {
+        assert!(matches!(invalid, Err(KernelError::InvalidRopeConfig(_))));
+    }
+}

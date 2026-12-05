@@ -6,9 +6,69 @@
 #![deny(unsafe_code)]
 
 mod kv;
+mod paged;
 pub use kv::{KvCache, KvCacheConfig, KvCacheError};
+pub use paged::{PagedKvCache, PagedKvCacheConfig};
 
-use rci_tensor::{TensorShape, TensorView, TensorViewMut};
+use rci_tensor::{TensorMetadata, TensorShape, TensorView, TensorViewMut};
+
+/// A layer view produced by a cache backend.
+///
+/// The flat cache returns a borrowed view; the paged cache materializes the
+/// visible rows because blocks are not contiguous with each other.
+#[derive(Debug)]
+pub enum KvLayerView<'a> {
+    Borrowed(TensorView<'a, f32>),
+    Owned {
+        metadata: TensorMetadata,
+        data: Vec<f32>,
+    },
+}
+impl KvLayerView<'_> {
+    /// Build a contiguous view over the visible rows. Callers keep the returned
+    /// value (and any owned bytes) alive for the duration of attention.
+    pub fn as_view(&self) -> Result<TensorView<'_, f32>, KvCacheError> {
+        match self {
+            Self::Borrowed(view) => Ok(view.clone()),
+            Self::Owned { metadata, data } => {
+                TensorView::new(data, metadata.clone()).map_err(KvCacheError::from)
+            }
+        }
+    }
+    pub fn metadata(&self) -> Result<&TensorMetadata, KvCacheError> {
+        match self {
+            Self::Borrowed(view) => Ok(view.metadata()),
+            Self::Owned { metadata, .. } => Ok(metadata),
+        }
+    }
+}
+
+/// Backend-independent cache operations needed by cached execution.
+///
+/// `keys_staged` and `values_staged` include the committed prefix plus the
+/// calling layer's staged rows. Implementations must not advance `position`
+/// until every layer has been staged and `commit` succeeds.
+pub trait KvCacheAccess {
+    fn config(&self) -> KvCacheConfig;
+    fn position(&self) -> usize;
+    fn has_staged(&self) -> bool;
+    fn stage(
+        &mut self,
+        layer: usize,
+        keys: &TensorView<'_, f32>,
+        values: &TensorView<'_, f32>,
+    ) -> Result<usize, KvCacheError>;
+    fn commit(&mut self) -> Result<usize, KvCacheError>;
+    fn abort_staged(&mut self);
+    fn keys_staged(&self, layer: usize) -> Result<KvLayerView<'_>, KvCacheError>;
+    fn values_staged(&self, layer: usize) -> Result<KvLayerView<'_>, KvCacheError>;
+    /// Create an independent cache with the current committed prefix.
+    ///
+    /// Staged transactions are rejected. The flat backend copies prefix rows;
+    /// the paged backend shares committed blocks and copies a shared partial
+    /// block before a later write.
+    fn fork_prefix(&self, max_bytes: u64) -> Result<Box<dyn KvCacheAccess>, KvCacheError>;
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AttentionError {

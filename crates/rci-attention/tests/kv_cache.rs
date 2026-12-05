@@ -462,3 +462,58 @@ fn staged_transactions_reject_duplicates_mixed_append_and_bad_rows() {
     assert!(!cache.has_staged());
     assert_eq!(cache.position(), 0);
 }
+
+#[test]
+fn fork_copies_prefix_and_rejects_staged_transactions() {
+    let c = config(4, 2, 1, 2);
+    let mut cache = KvCache::new(c, 4096).unwrap();
+    let k0 = [1., 2.];
+    let k1 = [5., 6.];
+    let v0 = [3., 4.];
+    let v1 = [7., 8.];
+    cache
+        .append(
+            &[view(&k0, &[1, 2, 1]), view(&k1, &[1, 2, 1])],
+            &[view(&v0, &[1, 2, 1]), view(&v1, &[1, 2, 1])],
+        )
+        .unwrap();
+
+    let mut fork = cache.fork_prefix(4096).unwrap();
+    assert_eq!(fork.position(), 1);
+    assert_eq!(
+        fork.layer_keys(0).unwrap().as_contiguous_slice(),
+        Some(&k0[..])
+    );
+    assert_eq!(
+        fork.layer_values(1).unwrap().as_contiguous_slice(),
+        Some(&v1[..])
+    );
+
+    let nk0 = [9., 10.];
+    let nk1 = [11., 12.];
+    let nv0 = [13., 14.];
+    let nv1 = [15., 16.];
+    fork.append(
+        &[view(&nk0, &[1, 2, 1]), view(&nk1, &[1, 2, 1])],
+        &[view(&nv0, &[1, 2, 1]), view(&nv1, &[1, 2, 1])],
+    )
+    .unwrap();
+    assert_eq!(fork.position(), 2);
+    assert_eq!(cache.position(), 1);
+    assert_eq!(
+        fork.layer_keys(1).unwrap().as_contiguous_slice(),
+        Some(&[5., 6., 11., 12.][..])
+    );
+    assert_eq!(
+        cache.layer_keys(1).unwrap().as_contiguous_slice(),
+        Some(&k1[..])
+    );
+
+    cache
+        .stage(0, &view(&k0, &[1, 2, 1]), &view(&v0, &[1, 2, 1]))
+        .unwrap();
+    assert_eq!(
+        cache.fork_prefix(4096).err(),
+        Some(KvCacheError::StagingInProgress)
+    );
+}

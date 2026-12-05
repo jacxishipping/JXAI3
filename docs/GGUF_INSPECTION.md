@@ -22,7 +22,7 @@ JSON. Convert using f32::from_bits or f64::from_bits when numeric values are
 needed. Empty arrays retain their element type.
 
 Tensor types F32, F16, BF16, I8, I16, I32, I64 and F64 have explicit byte sizes.
-Q4_0 and Q8_0 directories are recognized: dimension zero must be a multiple of
+Q4_0, Q4_1, Q5_0, Q5_1 and Q8_0 directories are recognized: dimension zero must be a multiple of
 32 and byte lengths use the block encodings from `rci-quant`. Other quantized
 types fail with UnsupportedTensorType carrying the tensor name and type ID.
 Inspection does not claim execution support for any dtype or for the architecture
@@ -83,7 +83,7 @@ establish exhaustive parser safety.
 ## Validation and format sources
 
 Seventeen parser tests cover valid v2/v3 fixtures, all metadata tags, unpacked
-types, Q4_0/Q8_0 block sizing, alignment overrides, invalid shapes and ranges,
+types, quantized block sizing, alignment overrides, invalid shapes and ranges,
 overlaps, unsupported formats, resource limits, malformed strings/keys/bools,
 nested arrays and truncation at every byte of a valid fixture. Three property tests exercise random bytes,
 mutations of valid directories, and structured nested arrays with exact value

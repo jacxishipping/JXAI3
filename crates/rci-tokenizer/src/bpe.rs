@@ -1,8 +1,9 @@
 //! Reference GPT-2-style byte-level BPE over caller-supplied pieces and merges.
 //!
 //! Input bytes are mapped to printable Unicode code points using the GPT-2
-//! mapping. Merges are applied by ascending merge rank. This type does not
-//! normalize text or match special-token strings in the input.
+//! mapping. Merges are applied by ascending merge rank. Optional GPT-2 or
+//! Llama-3-style pre-tokenization limits merges to reference-like chunks; no
+//! Unicode normalization or special-token string matching is applied.
 
 use crate::{
     DecodeOptions, EncodeOptions, SpecialTokens, TokenId, Tokenizer, TokenizerError, Vocabulary,
@@ -12,12 +13,26 @@ use std::collections::HashMap;
 const CONTROL: i32 = 2;
 const SPECIAL_END: i32 = 5;
 
+/// Reference-style chunk boundaries applied before byte-level BPE.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ByteLevelPreTokenizer {
+    /// Encode the whole input as one byte-level chunk, as earlier releases did.
+    None,
+    /// GPT-2 regex boundaries: contractions, optional space before letters or
+    /// numbers, number runs and punctuation runs.
+    Gpt2,
+    /// Llama-3 regex boundaries: like GPT-2 but with digit groups of up to
+    /// three and an optional non-newline punctuation prefix before letters.
+    Llama3,
+}
+
 /// GPT-2 byte-level BPE tokenizer with explicit pieces and merge ranks.
 ///
 /// `pieces` use the standard GPT-2 byte-to-Unicode representation. Each merge
 /// is a `"<left> <right>"` string; its index is its rank. Encoding repeatedly
 /// merges the adjacent pair with the lowest rank. Special-token strings in the
-/// input are not recognized specially.
+/// input are not recognized specially. The default constructor uses no
+/// pre-tokenizer; use [`Self::with_pre_tokenizer`] for reference-like chunking.
 #[derive(Debug, Clone)]
 pub struct Gpt2BpeTokenizer {
     vocabulary: Vocabulary,
@@ -27,6 +42,7 @@ pub struct Gpt2BpeTokenizer {
     merge_ranks: HashMap<String, usize>,
     byte_to_char: [char; 256],
     char_to_byte: HashMap<char, u8>,
+    pre_tokenizer: ByteLevelPreTokenizer,
 }
 impl Gpt2BpeTokenizer {
     pub fn new(
@@ -34,6 +50,22 @@ impl Gpt2BpeTokenizer {
         merges: Vec<String>,
         token_types: Option<Vec<i32>>,
         specials: SpecialTokens,
+    ) -> Result<Self, TokenizerError> {
+        Self::with_pre_tokenizer(
+            pieces,
+            merges,
+            token_types,
+            specials,
+            ByteLevelPreTokenizer::None,
+        )
+    }
+    /// Build a tokenizer with explicit pre-tokenization chunk boundaries.
+    pub fn with_pre_tokenizer(
+        pieces: Vec<String>,
+        merges: Vec<String>,
+        token_types: Option<Vec<i32>>,
+        specials: SpecialTokens,
+        pre_tokenizer: ByteLevelPreTokenizer,
     ) -> Result<Self, TokenizerError> {
         if pieces.is_empty() {
             return Err(TokenizerError::EmptyVocabulary);
@@ -111,26 +143,18 @@ impl Gpt2BpeTokenizer {
             merge_ranks,
             byte_to_char,
             char_to_byte,
+            pre_tokenizer,
         })
     }
-    fn is_special(&self, id: TokenId) -> bool {
-        if let Some(types) = &self.token_types {
-            return (CONTROL..=SPECIAL_END).contains(&types[id.0 as usize]);
-        }
-        let specials = self.vocabulary.specials();
-        specials.bos == Some(id) || specials.eos == Some(id) || specials.unknown == Some(id)
+    pub fn pre_tokenizer(&self) -> ByteLevelPreTokenizer {
+        self.pre_tokenizer
     }
-}
-impl Tokenizer for Gpt2BpeTokenizer {
-    fn vocabulary(&self) -> &Vocabulary {
-        &self.vocabulary
-    }
-    fn encode(&self, text: &str, options: EncodeOptions) -> Result<Vec<TokenId>, TokenizerError> {
+    fn encode_chunk(&self, chunk: &str, ids: &mut Vec<TokenId>) -> Result<(), TokenizerError> {
         let mut symbols = Vec::new();
         symbols
-            .try_reserve(text.len())
+            .try_reserve(chunk.len())
             .map_err(|_| TokenizerError::AllocationFailed)?;
-        for byte in text.as_bytes() {
+        for byte in chunk.as_bytes() {
             symbols.push(self.byte_to_char[usize::from(*byte)].to_string());
         }
         loop {
@@ -150,7 +174,6 @@ impl Tokenizer for Gpt2BpeTokenizer {
             let right = symbols.remove(index + 1);
             symbols[index].push_str(&right);
         }
-        let mut ids = Vec::new();
         ids.try_reserve(symbols.len())
             .map_err(|_| TokenizerError::AllocationFailed)?;
         for symbol in &symbols {
@@ -160,6 +183,25 @@ impl Tokenizer for Gpt2BpeTokenizer {
                     .get(symbol)
                     .ok_or_else(|| TokenizerError::MissingPiece(symbol.clone()))?,
             );
+        }
+        Ok(())
+    }
+    fn is_special(&self, id: TokenId) -> bool {
+        if let Some(types) = &self.token_types {
+            return (CONTROL..=SPECIAL_END).contains(&types[id.0 as usize]);
+        }
+        let specials = self.vocabulary.specials();
+        specials.bos == Some(id) || specials.eos == Some(id) || specials.unknown == Some(id)
+    }
+}
+impl Tokenizer for Gpt2BpeTokenizer {
+    fn vocabulary(&self) -> &Vocabulary {
+        &self.vocabulary
+    }
+    fn encode(&self, text: &str, options: EncodeOptions) -> Result<Vec<TokenId>, TokenizerError> {
+        let mut ids = Vec::new();
+        for (start, end) in pre_tokenize(self.pre_tokenizer, text) {
+            self.encode_chunk(&text[start..end], &mut ids)?;
         }
         let bos = if options.add_bos {
             Some(
@@ -235,6 +277,146 @@ impl Tokenizer for Gpt2BpeTokenizer {
         }
         String::from_utf8(bytes).map_err(|_| TokenizerError::InvalidUtf8)
     }
+}
+
+fn next_char(text: &str, position: usize) -> Option<(usize, char)> {
+    let character = text[position..].chars().next()?;
+    Some((position + character.len_utf8(), character))
+}
+
+fn contraction_end(text: &str, position: usize) -> Option<usize> {
+    if text.as_bytes()[position] != b'\'' {
+        return None;
+    }
+    let rest = text.as_bytes().get(position + 1..)?;
+    for suffix in [b"s".as_slice(), b"t", b"re", b"ve", b"m", b"ll", b"d"] {
+        if rest.len() >= suffix.len() && rest[..suffix.len()].eq_ignore_ascii_case(suffix) {
+            return Some(position + 1 + suffix.len());
+        }
+    }
+    None
+}
+
+fn run_end(text: &str, start: usize, predicate: impl Fn(char) -> bool) -> usize {
+    let mut end = start;
+    while let Some((next, character)) = next_char(text, end) {
+        if !predicate(character) {
+            break;
+        }
+        end = next;
+    }
+    end
+}
+
+fn punctuation_end(text: &str, start: usize) -> usize {
+    run_end(text, start, |character| {
+        !character.is_whitespace() && !character.is_alphabetic() && !character.is_numeric()
+    })
+}
+
+fn pre_tokenize(mode: ByteLevelPreTokenizer, text: &str) -> Vec<(usize, usize)> {
+    if mode == ByteLevelPreTokenizer::None {
+        return vec![(0, text.len())];
+    }
+    let mut ranges = Vec::new();
+    let mut position = 0;
+    while position < text.len() {
+        if let Some(end) = contraction_end(text, position) {
+            ranges.push((position, end));
+            position = end;
+            continue;
+        }
+        let (next, character) = next_char(text, position).expect("character at position");
+        let end = match mode {
+            ByteLevelPreTokenizer::None => unreachable!(),
+            ByteLevelPreTokenizer::Gpt2 => {
+                if character.is_alphabetic() {
+                    run_end(text, next, char::is_alphabetic)
+                } else if character.is_numeric() {
+                    run_end(text, next, char::is_numeric)
+                } else if character == ' ' {
+                    if let Some((after, following)) = next_char(text, next) {
+                        if following.is_alphabetic() {
+                            run_end(text, after, char::is_alphabetic)
+                        } else if following.is_numeric() {
+                            run_end(text, after, char::is_numeric)
+                        } else if !following.is_whitespace() {
+                            punctuation_end(text, after)
+                        } else {
+                            run_end(text, next, char::is_whitespace)
+                        }
+                    } else {
+                        next
+                    }
+                } else if character.is_whitespace() {
+                    run_end(text, next, char::is_whitespace)
+                } else {
+                    punctuation_end(text, next)
+                }
+            }
+            ByteLevelPreTokenizer::Llama3 => {
+                if character.is_alphabetic() {
+                    run_end(text, next, char::is_alphabetic)
+                } else if character.is_numeric() {
+                    let mut end = next;
+                    for _ in 0..2 {
+                        if let Some((after, following)) = next_char(text, end) {
+                            if following.is_numeric() {
+                                end = after;
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                    end
+                } else if character == ' ' {
+                    if let Some((after, following)) = next_char(text, next) {
+                        if following.is_alphabetic() {
+                            run_end(text, after, char::is_alphabetic)
+                        } else if !following.is_whitespace()
+                            && !following.is_numeric()
+                            && !following.is_alphabetic()
+                        {
+                            let mut end = punctuation_end(text, after);
+                            while let Some((after, following)) = next_char(text, end) {
+                                if following == '\r' || following == '\n' {
+                                    end = after;
+                                } else {
+                                    break;
+                                }
+                            }
+                            end
+                        } else {
+                            run_end(text, next, char::is_whitespace)
+                        }
+                    } else {
+                        next
+                    }
+                } else if character.is_whitespace() {
+                    run_end(text, next, char::is_whitespace)
+                } else if let Some((after, following)) = next_char(text, next) {
+                    if following.is_alphabetic() {
+                        run_end(text, after, char::is_alphabetic)
+                    } else {
+                        let mut end = punctuation_end(text, next);
+                        while let Some((after, following)) = next_char(text, end) {
+                            if following == '\r' || following == '\n' {
+                                end = after;
+                            } else {
+                                break;
+                            }
+                        }
+                        end
+                    }
+                } else {
+                    next
+                }
+            }
+        };
+        ranges.push((position, end));
+        position = end;
+    }
+    ranges
 }
 
 fn pair_key(left: &str, right: &str) -> String {

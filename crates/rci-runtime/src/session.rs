@@ -1,4 +1,6 @@
-use crate::{ExecutionPlan, ExecutionStorage, RuntimeError, TokenInput, WorkerConfig};
+use crate::{
+    ExecutionPlan, ExecutionStorage, QuantizedMatrix, RuntimeError, TokenInput, WorkerConfig,
+};
 use rci_kernels::registry::{KernelRegistry, SelectionReport};
 use rci_tensor::OwnedTensor;
 
@@ -125,6 +127,101 @@ impl<'a> Session<'a> {
         self.storage.as_ref().map_or(&[], |s| s.reports.as_slice())
     }
     /// Actual retained input and slot Vec capacity, excluding metadata/reports.
+    pub fn retained_payload_bytes(&self) -> u64 {
+        self.storage
+            .as_ref()
+            .map_or(0, |s| s.retained_payload_bytes)
+    }
+}
+
+/// Session-owned request state for a plan whose packed weights are borrowed.
+///
+/// The plan and registry are borrowed for the session lifetime; the packed
+/// matrices are validated once at construction and borrowed for `'w`. Run
+/// inputs and results have the same ownership and failure semantics as
+/// [`Session`], but execution uses the stored packed matrices instead of
+/// requiring them at every call.
+pub struct PackedSession<'a, 'w> {
+    plan: &'a ExecutionPlan,
+    registry: &'a KernelRegistry,
+    packed: Vec<QuantizedMatrix<'w>>,
+    inputs: Vec<OwnedTensor<f32>>,
+    tokens: Vec<TokenInput>,
+    storage: Option<ExecutionStorage>,
+    state: SessionState,
+    config: WorkerConfig,
+}
+impl<'a, 'w> PackedSession<'a, 'w> {
+    pub(crate) fn new(
+        plan: &'a ExecutionPlan,
+        registry: &'a KernelRegistry,
+        packed: Vec<QuantizedMatrix<'w>>,
+        config: WorkerConfig,
+    ) -> Result<Self, RuntimeError> {
+        plan.validate_packed(&packed)?;
+        Ok(Self {
+            plan,
+            registry,
+            packed,
+            inputs: Vec::new(),
+            tokens: Vec::new(),
+            storage: None,
+            state: SessionState::Idle,
+            config,
+        })
+    }
+    pub fn run(&mut self, inputs: Vec<OwnedTensor<f32>>) -> Result<(), RuntimeError> {
+        self.run_with_tokens(inputs, Vec::new())
+    }
+    /// Run with separate owned u32 token buffers under the same reset and
+    /// failure semantics as [`Session::run_with_tokens`].
+    pub fn run_with_tokens(
+        &mut self,
+        inputs: Vec<OwnedTensor<f32>>,
+        tokens: Vec<TokenInput>,
+    ) -> Result<(), RuntimeError> {
+        self.reset();
+        self.state = SessionState::Failed;
+        let storage = self
+            .plan
+            .execute_storage(&inputs, &tokens, &self.packed, self.registry)?;
+        self.inputs = inputs;
+        self.tokens = tokens;
+        self.storage = Some(storage);
+        self.state = SessionState::Completed;
+        Ok(())
+    }
+    /// Drop per-run inputs, slots and reports while retaining borrows and packed
+    /// weights.
+    pub fn reset(&mut self) {
+        self.storage = None;
+        self.inputs = Vec::new();
+        self.tokens = Vec::new();
+        self.state = SessionState::Idle;
+    }
+    pub fn packed_weights(&self) -> &[QuantizedMatrix<'w>] {
+        &self.packed
+    }
+    pub fn token_inputs(&self) -> &[TokenInput] {
+        &self.tokens
+    }
+    pub fn worker_config(&self) -> WorkerConfig {
+        self.config
+    }
+    pub fn state(&self) -> SessionState {
+        self.state
+    }
+    pub fn output(&self, index: usize) -> Option<&OwnedTensor<f32>> {
+        self.storage.as_ref()?.output(&self.inputs, index)
+    }
+    pub fn output_count(&self) -> usize {
+        self.storage
+            .as_ref()
+            .map_or(0, |s| s.output_locations.len())
+    }
+    pub fn reports(&self) -> &[SelectionReport] {
+        self.storage.as_ref().map_or(&[], |s| s.reports.as_slice())
+    }
     pub fn retained_payload_bytes(&self) -> u64 {
         self.storage
             .as_ref()

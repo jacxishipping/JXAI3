@@ -78,9 +78,12 @@ metadata; the caller supplies matching `rci_quant::QuantizedMatrix` views to
 `execute_with_packed(inputs, tokens, packed, registry)`. Before any node runs,
 the packed-weight count and every matrix's `rows`/`cols` must match the plan.
 Construction rejects non-block-aligned column counts. A plan requiring packed
-weights rejects plain `execute` with `PackedWeightCount`, and sessions/pools
-remain FP32-only. Packed bytes are borrowed for one execution and are never
-decoded into plan-owned FP32 storage.
+weights rejects plain `execute` with `PackedWeightCount`. `PackedSession`
+validates and retains borrowed matrices across runs, while
+`WorkerPool::try_submit_packed[_with_tokens]` moves validated
+`OwnedQuantizedMatrix` buffers into a queued request. Packed weight bytes are
+never decoded into plan-owned FP32 storage and are not charged to the pool's
+FP32 payload lease.
 
 ## Cache-backed attention
 

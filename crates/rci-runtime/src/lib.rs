@@ -37,11 +37,14 @@ mod tokens;
 pub use config::WorkerConfig;
 pub use memory_plan::{MemoryPlan, TensorLifetime};
 pub use pool::{JobHandle, OwnedExecution, PoolConfig, PoolError, WorkerPool};
-pub use rci_attention::{KvCache, KvCacheConfig, KvCacheError};
+pub use rci_attention::{
+    KvCache, KvCacheAccess, KvCacheConfig, KvCacheError, KvLayerView, PagedKvCache,
+    PagedKvCacheConfig,
+};
 pub use rci_kernels::CausalConfig;
 use rci_kernels::rope::RopePositions;
 pub use rci_kernels::rope::{RopeConfig, RopeLayout};
-pub use session::{Session, SessionState};
+pub use session::{PackedSession, Session, SessionState};
 pub use tokens::{TokenInput, TokenInputId};
 
 /// Index scoped to a plan: input IDs precede node-result IDs.
@@ -49,6 +52,7 @@ pub use tokens::{TokenInput, TokenInputId};
 pub struct TensorId(pub usize);
 
 #[derive(Debug, Clone, Copy)]
+#[allow(clippy::large_enum_variant)]
 pub enum Operator {
     Add,
     Multiply,
@@ -511,6 +515,25 @@ impl ExecutionPlan {
     ) -> Session<'a> {
         Session::new(self, registry, config)
     }
+    /// Create a synchronous session with validated borrowed packed weights.
+    ///
+    /// The packed matrices are shape-checked against this plan immediately and
+    /// then retained by reference for every run.
+    pub fn create_packed_session<'a, 'w>(
+        &'a self,
+        registry: &'a KernelRegistry,
+        packed: Vec<QuantizedMatrix<'w>>,
+    ) -> Result<PackedSession<'a, 'w>, RuntimeError> {
+        self.create_packed_session_with_config(registry, packed, WorkerConfig::default())
+    }
+    pub fn create_packed_session_with_config<'a, 'w>(
+        &'a self,
+        registry: &'a KernelRegistry,
+        packed: Vec<QuantizedMatrix<'w>>,
+        config: WorkerConfig,
+    ) -> Result<PackedSession<'a, 'w>, RuntimeError> {
+        PackedSession::new(self, registry, packed, config)
+    }
     fn validate_inputs(
         &self,
         inputs: &[OwnedTensor<f32>],
@@ -606,7 +629,7 @@ impl ExecutionPlan {
         inputs: &'a [OwnedTensor<f32>],
         tokens: &'a [TokenInput],
         packed: &[QuantizedMatrix<'_>],
-        cache: &mut KvCache,
+        cache: &mut dyn KvCacheAccess,
         registry: &KernelRegistry,
     ) -> Result<Execution<'a>, RuntimeError> {
         let mut cache = Some(cache);
@@ -619,7 +642,7 @@ impl ExecutionPlan {
             config: WorkerConfig::default(),
         })
     }
-    fn validate_cache(&self, cache: &KvCache) -> Result<(), RuntimeError> {
+    fn validate_cache(&self, cache: &dyn KvCacheAccess) -> Result<(), RuntimeError> {
         if cache.has_staged() {
             return Err(RuntimeError::CacheBusy);
         }
@@ -727,7 +750,7 @@ impl ExecutionPlan {
         inputs: &[OwnedTensor<f32>],
         tokens: &[TokenInput],
         packed: &[QuantizedMatrix<'_>],
-        cache: &mut Option<&mut KvCache>,
+        cache: &mut Option<&mut dyn KvCacheAccess>,
         registry: &KernelRegistry,
     ) -> Result<ExecutionStorage, RuntimeError> {
         if let Some(current) = cache.as_deref() {
@@ -758,7 +781,7 @@ impl ExecutionPlan {
         inputs: &[OwnedTensor<f32>],
         tokens: &[TokenInput],
         packed: &[QuantizedMatrix<'_>],
-        cache: &mut Option<&mut KvCache>,
+        cache: &mut Option<&mut dyn KvCacheAccess>,
         registry: &KernelRegistry,
     ) -> Result<ExecutionStorage, RuntimeError> {
         self.validate_packed(packed)?;
@@ -866,12 +889,10 @@ impl ExecutionPlan {
                 current
                     .stage(layer, b.as_ref().unwrap(), c.as_ref().unwrap())
                     .map_err(RuntimeError::Cache)?;
-                let keys = current
-                    .layer_keys_staged(layer)
-                    .map_err(RuntimeError::Cache)?;
-                let values = current
-                    .layer_values_staged(layer)
-                    .map_err(RuntimeError::Cache)?;
+                let keys = current.keys_staged(layer).map_err(RuntimeError::Cache)?;
+                let values = current.values_staged(layer).map_err(RuntimeError::Cache)?;
+                let key_view = keys.as_view().map_err(RuntimeError::Cache)?;
+                let value_view = values.as_view().map_err(RuntimeError::Cache)?;
                 let query_start =
                     u32::try_from(position).map_err(|_| RuntimeError::InvalidCache {
                         node: index,
@@ -887,8 +908,8 @@ impl ExecutionPlan {
                 let result = registry
                     .run(Request::CausalAttention {
                         q: &a,
-                        k: &keys,
-                        v: &values,
+                        k: &key_view,
+                        v: &value_view,
                         config,
                         workspace: workspace.as_mut_slice(),
                         out: &mut view,

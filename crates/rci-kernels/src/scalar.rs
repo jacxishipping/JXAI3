@@ -252,9 +252,11 @@ pub fn rope(
     for token in 0..tokens {
         let position = f64::from(positions.at(token)) / f64::from(config.position_scale());
         for pair in 0..rotary / 2 {
-            let frequency = f64::from(config.base()).powf(-2.0 * pair as f64 / rotary as f64);
+            let frequency = f64::from(config.base()).powf(-2.0 * pair as f64 / rotary as f64)
+                * f64::from(config.frequency_scale(pair));
             let (sin, cos) = (position * frequency).sin_cos();
-            let (sin, cos) = (sin as f32, cos as f32);
+            let amplitude = f64::from(config.amplitude());
+            let (sin, cos) = ((sin * amplitude) as f32, (cos * amplitude) as f32);
             let (first, second) = match config.layout() {
                 crate::rope::RopeLayout::Interleaved => (2 * pair, 2 * pair + 1),
                 crate::rope::RopeLayout::SplitHalf => (pair, pair + rotary / 2),

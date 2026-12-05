@@ -87,8 +87,8 @@ fn original_operations_execute_the_reported_scalar_implementation() {
     assert_eq!(data, expected);
     assert_eq!(result.report.selected.id, "scalar.f32.rms_norm");
     assert_eq!(result.report.selected.backend, Backend::Scalar);
-    assert_eq!(registry.descriptors().count(), 25);
-    assert_eq!(registry.hardware_info().compiled_kernels.len(), 25);
+    assert_eq!(registry.descriptors().count(), 37);
+    assert_eq!(registry.hardware_info().compiled_kernels.len(), 37);
     assert!(registry.descriptors().all(|d| d.backend == Backend::Scalar
         && d.required_features.is_empty()
         && d.workspace_bytes == 0));

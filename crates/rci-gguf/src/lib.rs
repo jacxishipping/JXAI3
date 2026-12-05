@@ -116,6 +116,12 @@ pub enum TensorType {
     F64,
     /// 32-element `f16`-scaled 4-bit blocks from `rci-quant`.
     Q4_0,
+    /// 32-element `f16`-scaled 4-bit blocks with an added minimum.
+    Q4_1,
+    /// 32-element `f16`-scaled 5-bit blocks with high bits.
+    Q5_0,
+    /// 32-element `f16`-scaled 5-bit blocks with high bits and a minimum.
+    Q5_1,
     /// 32-element `f16`-scaled 8-bit blocks from `rci-quant`.
     Q8_0,
 }
@@ -127,13 +133,16 @@ impl TensorType {
             Self::F16 | Self::BF16 | Self::I16 => 2,
             Self::F32 | Self::I32 => 4,
             Self::F64 | Self::I64 => 8,
-            Self::Q4_0 | Self::Q8_0 => return None,
+            Self::Q4_0 | Self::Q4_1 | Self::Q5_0 | Self::Q5_1 | Self::Q8_0 => return None,
         })
     }
     /// `(elements_per_block, encoded_bytes_per_block)` for block-quantized types.
     pub fn block_layout(self) -> Option<(u64, u64)> {
         match self {
             Self::Q4_0 => Some((rci_quant::QK as u64, rci_quant::Q4_0_BLOCK_BYTES as u64)),
+            Self::Q4_1 => Some((rci_quant::QK as u64, rci_quant::Q4_1_BLOCK_BYTES as u64)),
+            Self::Q5_0 => Some((rci_quant::QK as u64, rci_quant::Q5_0_BLOCK_BYTES as u64)),
+            Self::Q5_1 => Some((rci_quant::QK as u64, rci_quant::Q5_1_BLOCK_BYTES as u64)),
             Self::Q8_0 => Some((rci_quant::QK as u64, rci_quant::Q8_0_BLOCK_BYTES as u64)),
             _ => None,
         }
